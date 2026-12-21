@@ -32,7 +32,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
@@ -214,6 +214,8 @@ FORBIDDEN_META_RE = re.compile(
     r"\b(details?|детал[іиь]|задний фон|фон слайд\w*|размер шрифт\w*|объём текст\w*|textmenge)\s*[:=-]?",
     flags=re.IGNORECASE,
 )
+
+_LEADING_NUM_RE = re.compile(r"^\s*\d+\s*[.)]\s*")
 
 TRANSLIT_MAP = {
     "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue",
@@ -620,7 +622,6 @@ def _generate_procedural_illustration(
         color = acc_rgb if i % 2 == 0 else card_rgb
         draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(*color, alpha))
 
-    # Декоративная сетка и геометрия по теме
     step = 80
     grid_col = (*txt_rgb, 14)
     for x in range(0, w, step):
@@ -635,7 +636,13 @@ def _generate_procedural_illustration(
         draw.line((w // 2, h // 2, x2, y2), fill=(*acc_rgb, 110), width=4)
         draw.ellipse((x2 - 22, y2 - 22, x2 + 22, y2 + 22), fill=(*acc_rgb, 180))
 
-    draw.rounded_rectangle((110, 170, w - 110, h - 170), radius=36, fill=(*card_rgb, 200), outline=(*acc_rgb, 190), width=4)
+    draw.rounded_rectangle(
+        (110, 170, w - 110, h - 170),
+        radius=36,
+        fill=(*card_rgb, 200),
+        outline=(*acc_rgb, 190),
+        width=4,
+    )
 
     font_big = ImageFont.load_default()
     label = (heading or topic or "SLIDE")[:54]
@@ -686,9 +693,7 @@ async def _download_and_prepare(session: ClientSession, img_url: str, seen_hashe
         return None
     try:
         async with session.get(img_url) as resp:
-            if resp.status in (401, 403, 429):
-                return None
-            if resp.status != 200:
+            if resp.status in (401, 403, 429) or resp.status != 200:
                 return None
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if ctype and "image" not in ctype and "octet-stream" not in ctype:
@@ -813,7 +818,10 @@ async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str, se
                 if s_resp.status != 200:
                     continue
                 s_data = await s_resp.json(content_type=None)
-                for src in (((s_data.get("originalimage") or {}).get("source")) or "", ((s_data.get("thumbnail") or {}).get("source")) or ""):
+                for src in (
+                    ((s_data.get("originalimage") or {}).get("source")) or "",
+                    ((s_data.get("thumbnail") or {}).get("source")) or "",
+                ):
                     if src:
                         prepared = await _download_and_prepare(session, src, seen_hashes)
                         if prepared is not None:
@@ -946,7 +954,7 @@ async def attach_images_council(
     hash_lock = asyncio.Lock()
     seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/16.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/17.0"}
     enriched = [dict(s, _image_bytes=None, _image_hash="") for s in slides_data[:MAX_SLIDES]]
 
     reused_indices: set[int] = set()
@@ -1040,7 +1048,6 @@ async def attach_images_council(
                     item["_image_hash"] = digest
                     return
 
-        # Бесплатный локальный резерв
         async with hash_lock:
             local_pool = load_local_fallback_images(seen_hashes, limit=1)
             if local_pool:
@@ -1049,7 +1056,6 @@ async def attach_images_council(
                 item["_image_hash"] = digest
                 logger.info("Fallback image: %s", SOURCE_CODES["src_fallback_dir"])
                 return
-            # Бесплатная процедурная иллюстрация, чтобы не ронять сборку в пустоту
             data, digest = _generate_procedural_illustration(topic, heading, idx + 1, palette, seen_hashes)
             seen_hashes.add(digest)
             item["_image_bytes"] = data
@@ -1064,7 +1070,6 @@ async def attach_images_council(
 
 
 def _set_shape_opacity(shape, opacity_percent: int) -> None:
-    """Задаёт прозрачность заливки фигуры в XML python-pptx (0..100)."""
     clamped = max(0, min(100, int(opacity_percent)))
     fill = shape.fill._fill
     solid = fill.find(qn("a:solidFill"))
@@ -1080,6 +1085,10 @@ def _set_shape_opacity(shape, opacity_percent: int) -> None:
 
 def _clean_text_line(text: str) -> str:
     return re.sub(r"\s+", " ", FORBIDDEN_META_RE.sub("", text or "")).strip(" :;-")
+
+
+def _strip_leading_number(text: str) -> str:
+    return _LEADING_NUM_RE.sub("", (text or "").strip()).strip()
 
 
 def _normalize_strict_order(
@@ -1140,39 +1149,50 @@ def _check_language_match(text: str, lang_meta: dict[str, str]) -> bool:
 def _extract_quiz_questions(slides: list[dict], topic: str, lang_meta: dict[str, str]) -> list[str]:
     questions: list[str] = []
     for s in slides:
-        for b in s.get("bullets") or []:
+        role = str(s.get("role") or "").lower()
+        bullets = s.get("bullets") or []
+        kept: list[str] = []
+        for b in bullets:
             txt = _clean_text_line(str(b))
-            if "?" in txt and txt not in questions:
-                questions.append(txt)
-    if len(questions) >= 3:
-        return questions[:4]
-    iso = (lang_meta.get("iso") or "").lower()
-    fallback = {
-        "de": [
-            f"Welche Hauptmerkmale prägen das Thema «{topic}»?",
-            f"Welcher Fakt über «{topic}» überrascht am meisten?",
-            f"Welche Schlussfolgerung lässt sich aus «{topic}» ziehen?",
-        ],
-        "uk": [
-            f"Які ключові ознаки визначають тему «{topic}»?",
-            f"Який факт про «{topic}» є найбільш показовим?",
-            f"Який головний висновок можна зробити щодо «{topic}»?",
-        ],
-        "en": [
-            f"What are the core traits of «{topic}»?",
-            f"Which fact about «{topic}» stands out most?",
-            f"What is the main takeaway from «{topic}»?",
-        ],
-    }.get(iso, [
-        f"Какие главные признаки раскрывают тему «{topic}»?",
-        f"Какой факт о «{topic}» наиболее показателен?",
-        f"Какой основной вывод можно сделать по теме «{topic}»?",
-    ])
-    for q in fallback:
-        if q not in questions:
-            questions.append(q)
-        if len(questions) >= 3:
-            break
+            if "?" in txt:
+                clean_q = _strip_leading_number(txt)
+                if clean_q and clean_q not in questions:
+                    questions.append(clean_q)
+                if role == "conclusion":
+                    continue
+            kept.append(txt)
+        if role == "conclusion":
+            s["bullets"] = kept or [lang_meta["default_bullet"]]
+
+    if len(questions) < 3:
+        iso = (lang_meta.get("iso") or "").lower()
+        fallback = {
+            "de": [
+                f"Welche Hauptmerkmale prägen das Thema «{topic}»?",
+                f"Welcher Fakt über «{topic}» überrascht am meisten?",
+                f"Welche Schlussfolgerung lässt sich aus «{topic}» ziehen?",
+            ],
+            "uk": [
+                f"Які ключові ознаки визначають тему «{topic}»?",
+                f"Який факт про «{topic}» є найбільш показовим?",
+                f"Який головний висновок можна зробити щодо «{topic}»?",
+            ],
+            "en": [
+                f"What are the core traits of «{topic}»?",
+                f"Which fact about «{topic}» stands out most?",
+                f"What is the main takeaway from «{topic}»?",
+            ],
+        }.get(iso, [
+            f"Какие главные признаки раскрывают тему «{topic}»?",
+            f"Какой факт о «{topic}» наиболее показателен?",
+            f"Какой основной вывод можно сделать по теме «{topic}»?",
+        ])
+        for q in fallback:
+            clean_q = _strip_leading_number(q)
+            if clean_q not in questions:
+                questions.append(clean_q)
+            if len(questions) >= 3:
+                break
     return questions[:4]
 
 
@@ -1285,7 +1305,13 @@ def verify_presentation_requirements(
     return issues
 
 
-def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: dict[str, str], directives: dict) -> bytes:
+def build_pptx(
+    title: str,
+    subtitle: str,
+    slides_data: list[dict],
+    lang_meta: dict[str, str],
+    directives: dict,
+) -> bytes:
     palette = directives["palette"]
     verbosity = directives["verbosity"]
     rainbow_bg = bool(directives.get("rainbow_bg"))
@@ -1332,8 +1358,13 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
         role = str(item.get("role") or "content").lower()
         heading = (_clean_text_line(str(item.get("heading") or "")) or f"{idx}")[:120]
         lead = "" if verbosity == "compact" else _clean_text_line(str(item.get("lead") or ""))[:240]
-        fact = "" if (verbosity == "compact" or role in ("facts", "conclusion", "quiz")) else _clean_text_line(str(item.get("fact") or ""))[:220]
-        img_bytes: bytes | None = item.get("_image_bytes")
+        fact = (
+            ""
+            if (verbosity == "compact" or role in ("facts", "conclusion", "quiz"))
+            else _clean_text_line(str(item.get("fact") or ""))[:220]
+        )
+        raw_img = item.get("_image_bytes")
+        img_bytes: bytes | None = bytes(raw_img) if isinstance(raw_img, (bytes, bytearray)) and len(raw_img) > 0 else None
 
         slide = prs.slides.add_slide(blank)
         s_bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
@@ -1343,7 +1374,9 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
 
         if illustrated_bg and img_bytes:
             try:
-                bg_pic = slide.shapes.add_picture(io.BytesIO(img_bytes), Inches(0), Inches(0), width=Inches(13.333), height=Inches(7.5))
+                bg_pic = slide.shapes.add_picture(
+                    io.BytesIO(img_bytes), Inches(0), Inches(0), width=Inches(13.333), height=Inches(7.5)
+                )
                 slide.shapes._spTree.remove(bg_pic._element)
                 slide.shapes._spTree.insert(2, bg_pic._element)
                 card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.55), Inches(0.25), Inches(12.23), Inches(7.0))
@@ -1367,7 +1400,11 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
         tp.font.bold = True
         tp.font.color.rgb = slide_pal["text_fg"]
 
-        clean_bullets = [b[:bullet_limit] for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or [])) if b][:max_bullets]
+        clean_bullets = [
+            b[:bullet_limit]
+            for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or []))
+            if b
+        ][:max_bullets]
         use_side_photo = bool(img_bytes) and not illustrated_bg and role != "quiz"
         text_width = Inches(6.55) if use_side_photo else Inches(11.8)
         y_cursor = Inches(1.35)
@@ -1383,26 +1420,28 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
             y_cursor += Inches(0.72)
 
         has_banner = bool(fact) or (role in ("conclusion", "quiz") and include_thanks)
-        b_tf = slide.shapes.add_textbox(Inches(0.7), y_cursor, text_width, Inches(4.15 if has_banner else 5.2)).text_frame
+        b_tf = slide.shapes.add_textbox(Inches(0.7), y_cursor, text_width, Inches(4.05 if has_banner else 5.2)).text_frame
         b_tf.word_wrap = True
         for b_idx, bullet in enumerate(clean_bullets):
             bp = b_tf.paragraphs[0] if b_idx == 0 else b_tf.add_paragraph()
+            clean_b = _strip_leading_number(bullet) if role == "quiz" else bullet
             prefix = f"{b_idx + 1}. " if role == "quiz" else "▪ "
-            bp.text = f"{prefix}{bullet}"
+            bp.text = f"{prefix}{clean_b}"
             bp.font.size = bullet_pt if not use_side_photo else Pt(max(14, int(bullet_pt.pt) - 1))
             bp.font.color.rgb = slide_pal["text_fg"]
             bp.space_after = Pt(10 if role == "quiz" else (8 if verbosity == "detailed" else 10))
 
         if fact:
-            f_card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.7), Inches(6.28), text_width, Inches(0.78))
+            f_card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.7), Inches(6.22), text_width, Inches(0.76))
             f_card.fill.solid()
             f_card.fill.fore_color.rgb = slide_pal["fact_bg"]
             f_card.line.fill.background()
-            f_tf = slide.shapes.add_textbox(Inches(0.88), Inches(6.35), text_width - Inches(0.35), Inches(0.65)).text_frame
+            f_tf = slide.shapes.add_textbox(Inches(0.88), Inches(6.26), text_width - Inches(0.35), Inches(0.68)).text_frame
             f_tf.word_wrap = True
+            f_tf.vertical_anchor = MSO_ANCHOR.MIDDLE
             fp = f_tf.paragraphs[0]
-            fp.text = f"{lang_meta['fact_label']}: {fact}"
-            fp.font.size = Pt(14)
+            fp.text = f"{lang_meta['fact_label']}: {fact[:170]}"
+            fp.font.size = Pt(13)
             fp.font.bold = True
             fp.font.color.rgb = slide_pal["text_fg"]
         elif role in ("conclusion", "quiz") and include_thanks:
@@ -1412,6 +1451,7 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
             t_card.line.fill.background()
             t_tf = slide.shapes.add_textbox(Inches(0.9), Inches(6.34), Inches(11.53), Inches(0.6)).text_frame
             t_tf.word_wrap = True
+            t_tf.vertical_anchor = MSO_ANCHOR.MIDDLE
             tp_end = t_tf.paragraphs[0]
             tp_end.text = lang_meta["thanks_default"]
             tp_end.alignment = PP_ALIGN.CENTER
