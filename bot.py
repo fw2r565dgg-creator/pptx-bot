@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "11"
+VERSION = "12"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -89,7 +89,11 @@ THEMES = {
     "green": ("DDF1E4", "FBFFFC", "0E9F6E", "0F2A1F", "3F6152", "D7F0E1"),
     "warm": ("FFF0DC", "FFFCF7", "EA7317", "33210F", "705640", "FFE8CC"),
     "pink": ("FDE7F1", "FFFBFD", "D6468B", "3A1327", "73475C", "FBDDEB"),
+    "business": ("FFFFFF", "FFFFFF", "1F3A5F", "111827", "4B5563", "F3F4F6"),
 }
+# слова, после которых фон чистый: без рисунков и лишних цветов
+STRICT_WORDS = (r"сдержан|стриман|делов|ділов|минимал|мінімал|строг|офиц|офіц|"
+                r"без (лишн|зайв|рисунк|малюнк|фон)|business|minimal|formal|professional")
 
 # настроение фото: надпись на кнопке и слово для поиска
 MOODS = {
@@ -172,7 +176,8 @@ def lang_info(code: str) -> dict:
 
 # названия для меню
 COLOR_NAMES = {"bright": "🌈 Яркие", "light": "🔵 Светлые", "dark": "🌙 Тёмные",
-               "green": "🌿 Зелёные", "warm": "🧡 Тёплые", "pink": "🌸 Розовые"}
+               "green": "🌿 Зелёные", "warm": "🧡 Тёплые", "pink": "🌸 Розовые",
+               "business": "💼 Деловые"}
 BACKGROUND_CHOICES = ("Собачки", "Котики", "Космос", "Цветы", "Природа", "Море", "Спорт", "Музыка")
 
 
@@ -398,9 +403,15 @@ def normalize_slides(data: dict) -> list[dict]:
     return result
 
 
-def wants_quiz(details: str) -> bool:
-    return not re.search(r"(без|не надо|не нужн\w*|no)\s+(\w+\s+)?(вопрос|тест|запитан|викторин|quiz)",
-                         details.lower())
+def wants_quiz(details: str, topic: str = "") -> bool:
+    """Вопросы в конце только по просьбе."""
+    low = details.lower()
+    if re.search(r"(\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне делай|"
+                 r"\bне добавляй|\bno)\s+(\w+\s+)?(вопрос|тест|запитан|питан|викторин|вікторин|quiz|question)", low):
+        return False
+    asked = r"вопрос|запитан|питанн|\bтест|викторин|вікторин|quiz|question"
+    in_topic = r"(с вопросами|з запитаннями|з питаннями|вопросы в конце|запитання в кінці)"
+    return bool(re.search(asked, low) or re.search(in_topic, topic.lower()))
 
 
 def build_prompt(topic: str, count: int, lang: str, details: str, quiz: bool,
@@ -431,7 +442,7 @@ so never mention design wishes in the text."""
 async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, details: str,
                         background: str = "", mood: str = "", color: str = "") -> dict:
     lang = lang_info(lang_code)
-    quiz_on = total >= 3 and wants_quiz(details)
+    quiz_on = total >= 3 and wants_quiz(details, topic)
     count = total - 1 - int(quiz_on)  # минус титульный и слайд с вопросами
 
     mood = mood or find_mood(details)
@@ -457,17 +468,25 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     theme = str(data.get("theme") or "").lower()
     low = details.lower()
+    explicit = False  # человек сам назвал цвет
     for name, words in {"dark": ("тёмн", "темн", "неон", "dark"), "green": ("зелён", "зелен", "green"),
                         "pink": ("розов", "рожев", "pink"), "warm": ("оранж", "тепл", "warm"),
                         "light": ("светл", "світл", "light")}.items():
         if any(w in low for w in words):
-            theme = name
+            theme, explicit = name, True
             break
     bright = bool(re.search(BRIGHT_WORDS, low))
     if bright:
         theme = "bright"
+    strict = bool(re.search(STRICT_WORDS, low))
+    if strict:
+        bright = False
+        if not explicit:
+            theme = "business"
     if color in THEMES:  # выбор в меню важнее всего
         theme, bright = color, color == "bright"
+    # рисунки, выбранные в меню, оставляем даже в деловом стиле
+    plain = (strict or theme == "business") and not background
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
@@ -484,6 +503,7 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     return {
         "bright": bright,
+        "plain": plain,
         "background_query": background_query,
         "mood": mood,
         "mood_word": MOODS[mood][1] if mood in MOODS else clean(data.get("photo_mood"), 30),
@@ -987,6 +1007,9 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
 
     def new_slide(card=(0.55, 0.4, 12.78, 7.1)):
         slide = prs.slides.add_slide(prs.slide_layouts[6])
+        if deck.get("plain"):  # ровный фон без рисунков (прямоугольник виден и в PDF)
+            add_box(slide, 0, 0, 13.333, 7.5, THEMES[theme][0])
+            return slide
         if card not in backgrounds:
             backgrounds[card] = make_background(theme, deck["icons"], seed, card, background)
         picture = backgrounds[card]
