@@ -64,10 +64,9 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "8"
+VERSION = "7"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
-MAX_WISH_LEN = 200  # пожелания к фону и фото
 BUILD_TIMEOUT = 300  # секунд на всю сборку
 
 LANGS = {
@@ -108,7 +107,7 @@ BACKGROUNDS = {
     r"кошк|кошеч|кошен|котик|котят|\bкот(ы|ов|ики)?\b|\bcats?\b|kitten": ["cat", "paw", "yarn", "fish"],
     r"космос|планет|space": ["planet", "rocket", "star"],
     r"цвет[ыо]|квіт|flower": ["flower", "leaf", "sun"],
-    r"природ|лес|ліс|дерев|nature|tree": ["tree", "leaf", "mountain", "sun"],
+    r"природ|лес|ліс|nature": ["tree", "leaf", "mountain", "sun"],
     r"море|океан|sea|ocean": ["wave", "fish", "drop", "sun"],
     r"спорт|футбол|sport": ["ball", "star", "crown"],
     r"музык|музик|music": ["music", "star", "heart"],
@@ -168,35 +167,55 @@ def lang_info(code: str) -> dict:
     return {"button": f"🌐 {code}", "prompt": code, "quiz": "", "fact": "", "thanks": "", "answers": ""}
 
 
+# названия для меню
+COLOR_NAMES = {"bright": "🌈 Яркие", "light": "🔵 Светлые", "dark": "🌙 Тёмные",
+               "green": "🌿 Зелёные", "warm": "🧡 Тёплые", "pink": "🌸 Розовые"}
+BACKGROUND_CHOICES = ("Собачки", "Котики", "Космос", "Цветы", "Природа", "Море", "Спорт", "Музыка")
+
+
 def btn(text: str, data: str, on: bool = False) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=f"✓ {text}" if on else text, callback_data=data)
 
 
-def photo_label(mood: str) -> str:
-    """Старые сохранённые коды показываем словами."""
-    return MOODS[mood][0].lower() if mood in MOODS else mood
-
-
-def short(text: str) -> str:
-    return text if len(text) <= 24 else text[:23] + "…"
+def grid(buttons: list, per_row: int = 2) -> list:
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
 
 
 def keyboard(s: Settings) -> InlineKeyboardMarkup:
+    """Главное меню: на каждой кнопке видно, что сейчас выбрано."""
     presets = (4, 6, 8, 10)
     custom = s.lang not in LANGS
+    color = COLOR_NAMES.get(s.theme, "по теме")
+    background = s.background[:18] or "по теме"
+    mood = MOODS[s.mood][0].lower() if s.mood in MOODS else s.mood[:18]
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn(str(n), f"slides:{n}", s.slides == n) for n in presets]
         + [btn("Другое" if s.slides in presets else str(s.slides), "slides:custom", s.slides not in presets)],
         [btn(v["button"], f"lang:{k}", s.lang == k) for k, v in LANGS.items()]
         + [btn(f"🌐 {s.lang[:10]}" if custom else "🌐 Другое", "lang:custom", custom)],
-        [btn(f"🖼 Фон: {short(s.background) or 'авто'}", "bg:set")],
-        [btn(f"📷 Фото: {short(photo_label(s.mood)) if s.mood else 'авто'}", "mood:set")],
-        [btn("📝 Пожелания", "details:set", bool(s.details)), btn("🗑 Очистить всё", "details:clear")],
+        [btn(f"Цвета: {color}", "menu:color")],
+        [btn(f"Рисунки на фоне: {background}", "menu:bg")],
+        [btn(f"Фото: {mood}", "menu:mood")],
+        [btn("📝 Пожелания", "details:set", bool(s.details)), btn("🗑 Очистить", "details:clear")],
     ])
 
 
-def auto_keyboard(kind: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[btn("Авто", f"{kind}:auto"), btn("← Назад", "menu:main")]])
+def submenu(kind: str, s: Settings) -> tuple[str, InlineKeyboardMarkup]:
+    if kind == "color":
+        title = "Выбери цвета презентации:"
+        items = [btn("По теме", "color:auto", not s.theme)]
+        items += [btn(name, f"color:{key}", s.theme == key) for key, name in COLOR_NAMES.items()]
+    elif kind == "bg":
+        title = "Что нарисовать на фоне слайдов?"
+        items = [btn("По теме", "bg:auto", not s.background)]
+        items += [btn(name, f"bg:{name}", s.background == name) for name in BACKGROUND_CHOICES]
+        items.append(btn("✏️ Своё", "bg:custom", bool(s.background) and s.background not in BACKGROUND_CHOICES))
+    else:
+        title = "Какие фотографии подбирать?"
+        items = [btn(name.capitalize(), f"mood:{code or 'auto'}", s.mood == code)
+                 for code, (name, _) in MOODS.items()]
+        items.append(btn("✏️ Своё", "mood:custom", s.mood not in MOODS))
+    return title, InlineKeyboardMarkup(inline_keyboard=grid(items) + [[btn("← Назад", "menu:main")]])
 
 
 # ───────────────────────── Gemini ─────────────────────────
@@ -325,8 +344,7 @@ Return JSON with:
   Requested background: {json.dumps(background or "none, fit the topic", ensure_ascii=False)}
 - background_match: false only if a background was requested and these drawings cannot show it
 - background_query: 1-3 ENGLISH words for the requested background, or empty
-- photo_mood: ONE English search word for the requested photo style {json.dumps(mood or "none", ensure_ascii=False)}, or empty.
-  Every image_query must also suit that style.
+- photo_mood: ONE English word for the requested photo mood {json.dumps(mood or "none", ensure_ascii=False)}, or empty
 - slides: EXACTLY {count} slides. The first introduces the topic{", the last is a conclusion" if count > 1 else ""}.
   Each: heading (max 7 words), lead (1 sentence), bullets (3-4 full informative sentences, max 20 words each),
   fact (1 surprising true fact, max 22 words), image_query (2-3 ENGLISH words for a stock photo search).
@@ -337,14 +355,14 @@ so never mention design wishes in the text."""
 
 
 async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, details: str,
-                        background: str = "", mood: str = "") -> dict:
+                        background: str = "", mood: str = "", color: str = "") -> dict:
     lang = lang_info(lang_code)
     quiz_on = total >= 3 and wants_quiz(details)
     count = total - 1 - int(quiz_on)  # минус титульный и слайд с вопросами
 
-    wish = MOODS[mood][1] if mood in MOODS else mood          # что просили про фото
-    effect = mood if mood in MOODS else find_mood(mood or details)  # сепия, приглушённые цвета
-    prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on, background, wish)
+    mood = mood or find_mood(details)
+    prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on,
+                          background, MOODS[mood][1] if mood in MOODS else mood)
     data = await gemini.ask(prompt)
     slides = normalize_slides(data)
 
@@ -364,9 +382,9 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
                 quiz.append({"question": clean(item["question"], 160), "answer": clean(item.get("answer"), 160)})
 
     theme = str(data.get("theme") or "").lower()
-    low = f"{details} {background}".lower()
+    low = details.lower()
     for name, words in {"dark": ("тёмн", "темн", "неон", "dark"), "green": ("зелён", "зелен", "green"),
-                        "pink": ("розов", "рожев", "pink"), "warm": ("оранж", "тепл", "тёпл", "warm"),
+                        "pink": ("розов", "рожев", "pink"), "warm": ("оранж", "тепл", "warm"),
                         "light": ("светл", "світл", "light")}.items():
         if any(w in low for w in words):
             theme = name
@@ -374,12 +392,12 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
     bright = bool(re.search(BRIGHT_WORDS, low))
     if bright:
         theme = "bright"
+    if color in THEMES:  # выбор в меню важнее всего
+        theme, bright = color, color == "bright"
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
-    # "природа, цветы, деревья" - берём рисунки для всего, что названо
-    known = list(dict.fromkeys(
-        icon for pattern, names in BACKGROUNDS.items() if re.search(pattern, background.lower()) for icon in names))
+    known = next((v for k, v in BACKGROUNDS.items() if re.search(k, background.lower())), None)
     if known:
         icons = known
     elif background and data.get("background_match") is False:
@@ -389,8 +407,8 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
     return {
         "bright": bright,
         "background_query": background_query,
-        "mood": effect,
-        "mood_word": clean(data.get("photo_mood"), 30) or (MOODS[effect][1] if effect else ""),
+        "mood": mood,
+        "mood_word": MOODS[mood][1] if mood in MOODS else clean(data.get("photo_mood"), 30),
         "title": clean(data.get("title") or topic, 100),
         "subtitle": clean(data.get("subtitle"), 160),
         "theme": theme if theme in THEMES else "light",
@@ -1089,8 +1107,8 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         "slides": f"Напиши число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
         "lang": "Напиши язык:",
         "details": "Напиши пожелания (например: интересно, с вопросами в конце):",
-        "bg": "Напиши, что хочешь на фоне. Например: природа, цветы и деревья, тёплые цвета. Если всё равно, нажми «Авто».",
-        "mood": "Напиши, какие хочешь фото. Например: современные и потрясающие, с ностальгией. Если всё равно, нажми «Авто».",
+        "bg": "Что нарисовать на фоне? Например: собачки, космос, цветы. Или напиши «авто».",
+        "mood": "Какие фото хочешь? Например: грустные, уютные, ностальгия. Или «авто».",
     }
 
     @dp.message(CommandStart())
@@ -1132,19 +1150,23 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         awaiting.pop(uid, None)
         if value in ("custom", "set"):
             awaiting[uid] = kind
-            markup = auto_keyboard(kind) if kind in ("bg", "mood") else None
-            await callback.message.answer(prompts[kind], reply_markup=markup)
+            await callback.message.answer(prompts[kind])
             return
-        if kind == "slides" and value.isdigit():
+        if kind == "menu" and value != "main":
+            await show(callback, *submenu(value, s))
+            return
+        if kind == "slides":
             s.slides = int(value)
         elif kind == "lang":
             s.lang = value
-        elif kind == "details":  # "Очистить всё"
-            s.details = s.background = s.mood = ""
+        elif kind == "details":
+            s.details = ""
+        elif kind == "color":
+            s.theme = value if value in THEMES else ""
         elif kind == "bg":
-            s.background = ""
+            s.background = "" if value == "auto" else value
         elif kind == "mood":
-            s.mood = ""
+            s.mood = "" if value == "auto" else value
         store.save()
         await show(callback, "Выбери параметры или отправь тему.", keyboard(s))
 
@@ -1171,13 +1193,13 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                           text[:MAX_LANG_LEN])
             reply = "Язык сохранён."
         elif mode in ("bg", "mood"):
-            value = "" if text.lower() in ("авто", "auto", "нет") else text[:MAX_WISH_LEN]
+            value = "" if text.lower() in ("авто", "auto", "нет") else text[:MAX_LANG_LEN]
             if mode == "bg":
                 s.background = value
-                reply = "Пожелание к фону сохранено."
+                reply = "Фон сохранён."
             else:
-                s.mood = value
-                reply = "Пожелание к фото сохранено."
+                s.mood = find_mood(value) or value
+                reply = "Настроение фото сохранено."
         elif mode == "details":
             s.details = text[:MAX_DETAILS_LEN]
             reply = "Пожелания сохранены. Теперь отправь тему."
@@ -1197,7 +1219,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             await message.answer("Уже собираю презентацию. Дождись завершения.")
             return
         busy.add(uid)
-        lang_code, bg_wish, mood = s.lang, s.background, s.mood  # фиксируем настройки
+        lang_code, bg_wish, mood, color = s.lang, s.background, s.mood, s.theme  # фиксируем настройки
         status = None
 
         async def heartbeat():
@@ -1209,7 +1231,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 await asyncio.sleep(5)
 
         async def build():
-            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood)
+            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood, color)
             picture = None
             if deck["background_query"]:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
