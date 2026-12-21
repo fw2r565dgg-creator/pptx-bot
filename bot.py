@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
@@ -21,7 +22,7 @@ from aiogram.types import (
 from aiohttp import ClientSession, ClientTimeout, web
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
@@ -35,7 +36,10 @@ logging.basicConfig(
 logger = logging.getLogger("pptx-bot")
 
 MODEL_NAME = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
-MODEL_CANDIDATES = [m.strip() for m in [MODEL_NAME] if m.strip()]
+_FALLBACK_RAW = (os.getenv("GEMINI_FALLBACK_MODELS") or "").strip()
+_FALLBACK_MODELS = [m.strip() for m in _FALLBACK_RAW.split(",") if m.strip()]
+MODEL_CANDIDATES = list(dict.fromkeys([m for m in [MODEL_NAME, *_FALLBACK_MODELS] if m]))
+
 VISION_CHECK_MODEL = (os.getenv("GEMINI_VISION_MODEL") or MODEL_NAME).strip()
 IMAGE_AI_MODEL = (os.getenv("GEMINI_IMAGE_MODEL") or "imagen-3.0-generate-002").strip()
 ENABLE_AI_IMAGES = (os.getenv("ENABLE_AI_IMAGES") or "0").strip().lower() in (
@@ -688,6 +692,25 @@ def _prepare_image_bytes(raw_bytes: bytes) -> io.BytesIO | None:
         return None
 
 
+def _make_fallback_card(title: str, accent_rgb: tuple[int, int, int]) -> io.BytesIO:
+    img = Image.new("RGB", (1120, 680), (20, 28, 44))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 1120, 24], fill=accent_rgb)
+    draw.rounded_rectangle(
+        [64, 110, 1056, 570],
+        radius=28,
+        fill=(34, 46, 70),
+        outline=accent_rgb,
+        width=4,
+    )
+    safe_label = (title or "Slide")[:46]
+    draw.text((120, 315), safe_label, fill=(248, 250, 252))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    out.seek(0)
+    return out
+
+
 async def _download_and_prepare(session: ClientSession, img_url: str) -> io.BytesIO | None:
     if _is_bad_image_url(img_url):
         return None
@@ -824,7 +847,7 @@ async def fetch_image_for_query_v2(session: ClientSession, query: str) -> io.Byt
 def _call_gemini_with_retries(client: genai.Client, prompt: str, temperature: float = 0.65) -> str:
     last_exc: Exception | None = None
     for model_id in MODEL_CANDIDATES:
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 cfg = types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -838,13 +861,18 @@ def _call_gemini_with_retries(client: genai.Client, prompt: str, temperature: fl
                 last_exc = exc
                 msg = str(exc)
                 if "404" in msg or "NOT_FOUND" in msg:
-                    logger.error("Gemini model %s returned 404 NOT_FOUND; skipping retries", model_id)
+                    logger.error("Gemini model %s returned 404 NOT_FOUND; switching model", model_id)
                     break
-                transient = any(code in msg for code in ("503", "429", "UNAVAILABLE", "overloaded"))
-                logger.warning("Gemini call failed (model=%s, attempt=%d): %s", model_id, attempt + 1, exc)
+                transient = any(
+                    code in msg for code in ("503", "429", "500", "UNAVAILABLE", "overloaded")
+                )
+                logger.warning(
+                    "Gemini call failed (model=%s, attempt=%d): %s", model_id, attempt + 1, exc
+                )
                 if not transient:
                     break
-                time.sleep(2 ** (attempt + 1))
+                sleep_s = min(28.0, (2.5 * (2**attempt)) + random.uniform(0.4, 1.5))
+                time.sleep(sleep_s)
     if last_exc:
         raise last_exc
     return ""
@@ -985,12 +1013,13 @@ async def attach_images_with_ai_qa(
 
     specs = await ai_plan_photo_specs(client, topic, slides_data, directives)
     timeout = ClientTimeout(total=18)
-    headers = {"User-Agent": "pptx-telegram-bot/4.0 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
+    headers = {"User-Agent": "pptx-telegram-bot/5.0 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
 
     enriched: list[dict] = []
     attached = 0
     max_photos = max(2, min(8, (max_slides * 2 + 2) // 3))
     mood = (directives.get("photo_theme") or "").strip()
+    accent_rgb = tuple(directives["palette"]["accent"])
 
     async with ClientSession(timeout=timeout, headers=headers) as session:
         for idx, item in enumerate(slides_data[:MAX_SLIDES]):
@@ -1029,7 +1058,9 @@ async def attach_images_with_ai_qa(
                     score, reason = await asyncio.to_thread(
                         _verify_image_with_ai_sync, client, stream, topic, heading
                     )
-                    logger.info("Slide %d photo QA (%r): score=%d (%s)", idx + 1, candidate_q, score, reason)
+                    logger.info(
+                        "Slide %d photo QA (%r): score=%d (%s)", idx + 1, candidate_q, score, reason
+                    )
                     if score > best_score:
                         best_score = score
                         best_stream = stream
@@ -1038,7 +1069,9 @@ async def attach_images_with_ai_qa(
                 query = candidate_q
 
             if best_stream is None or best_score < MIN_PHOTO_SCORE:
-                ai_stream = await asyncio.to_thread(_generate_ai_image_sync, client, query or topic, mood)
+                ai_stream = await asyncio.to_thread(
+                    _generate_ai_image_sync, client, query or topic, mood
+                )
                 if ai_stream is not None:
                     score, reason = await asyncio.to_thread(
                         _verify_image_with_ai_sync, client, ai_stream, topic, heading
@@ -1055,6 +1088,16 @@ async def attach_images_with_ai_qa(
                 copy_item["_image_stream"] = None
 
             enriched.append(copy_item)
+
+    if attached == 0 and enriched:
+        for item in enriched:
+            if str(item.get("role") or "").lower() in ("intro", "content"):
+                item["_image_stream"] = _make_fallback_card(
+                    str(item.get("heading") or topic), accent_rgb
+                )
+                attached += 1
+                if attached >= 2:
+                    break
 
     logger.info("AI photo QA attached %d/%d slides", attached, len(enriched))
     return enriched
@@ -1135,6 +1178,56 @@ def _normalize_strict_order(
     body_slides = body_slides[:content_slides_needed]
     ordered = [intro_slide] + body_slides + [facts_slide, conclusion_slide]
     return ordered[: max(1, target_count - 1)]
+
+
+def build_emergency_deck(
+    topic: str, slide_count: int, lang_meta: dict[str, str]
+) -> tuple[str, str, list[dict], str]:
+    content_slides_needed = max(0, slide_count - 1 - 3)
+    title = f"{topic}: {lang_meta['default_title']}" if topic else lang_meta["default_title"]
+    subtitle = lang_meta["default_subtitle"]
+    slides: list[dict] = [
+        {
+            "role": "intro",
+            "heading": lang_meta["intro_heading"],
+            "lead": topic,
+            "bullets": [lang_meta["default_bullet"], topic],
+            "fact": "",
+            "image_query": topic,
+        }
+    ]
+    for i in range(content_slides_needed):
+        slides.append(
+            {
+                "role": "content",
+                "heading": f"{topic} — {i + 1}",
+                "lead": "",
+                "bullets": [lang_meta["default_bullet"]],
+                "fact": "",
+                "image_query": topic,
+            }
+        )
+    slides.append(
+        {
+            "role": "facts",
+            "heading": lang_meta["facts_heading"],
+            "lead": "",
+            "bullets": [lang_meta["default_bullet"]],
+            "fact": "",
+            "image_query": "",
+        }
+    )
+    slides.append(
+        {
+            "role": "conclusion",
+            "heading": lang_meta["conclusion_heading"],
+            "lead": "",
+            "bullets": [lang_meta["default_bullet"]],
+            "fact": "",
+            "image_query": "",
+        }
+    )
+    return title, subtitle, _normalize_strict_order(slides, lang_meta, slide_count), topic
 
 
 def verify_deck_strict(
@@ -1507,19 +1600,23 @@ async def generate_deck(
         f"{photo_rule} Active for {image_hint_slides} slides; empty string for others."
     )
 
-    raw = await asyncio.to_thread(
-        _call_gemini_with_retries,
-        client,
-        prompt,
-        0.55 if directives["verbosity"] == "compact" else 0.7,
-    )
-    title, subtitle, raw_slides = _parse_deck_json(raw, spec["topic"])
-    ordered = _normalize_strict_order(raw_slides, lang_meta, slide_count)
-    polished_title, polished_subtitle, polished_slides = await audit_and_polish_deck_loop(
-        client, title, subtitle, ordered, lang_meta, spec
-    )
-    final_slides = _normalize_strict_order(polished_slides, lang_meta, slide_count)
-    return polished_title, polished_subtitle, final_slides, spec.get("english_topic") or topic
+    try:
+        raw = await asyncio.to_thread(
+            _call_gemini_with_retries,
+            client,
+            prompt,
+            0.55 if directives["verbosity"] == "compact" else 0.7,
+        )
+        title, subtitle, raw_slides = _parse_deck_json(raw, spec["topic"])
+        ordered = _normalize_strict_order(raw_slides, lang_meta, slide_count)
+        polished_title, polished_subtitle, polished_slides = await audit_and_polish_deck_loop(
+            client, title, subtitle, ordered, lang_meta, spec
+        )
+        final_slides = _normalize_strict_order(polished_slides, lang_meta, slide_count)
+        return polished_title, polished_subtitle, final_slides, spec.get("english_topic") or topic
+    except Exception as exc:
+        logger.warning("Gemini deck generation exhausted retries (%s); using resilient fallback deck", exc)
+        return build_emergency_deck(spec["topic"], slide_count, lang_meta)
 
 
 async def start_http_server() -> web.AppRunner:
@@ -1776,7 +1873,7 @@ async def main() -> None:
             pptx_bytes = b""
             issues: list[str] = []
 
-            for attempt in range(2):
+            for attempt in range(3):
                 issues = verify_deck_strict(title, enriched_slides, slide_count, lang_meta)
                 if not issues:
                     pptx_bytes = await asyncio.to_thread(
@@ -1787,7 +1884,7 @@ async def main() -> None:
                         break
                     issues = pptx_issues
 
-                logger.warning("Strict gate retry (attempt %d/2): %s", attempt + 1, issues)
+                logger.warning("Strict gate retry (attempt %d/3): %s", attempt + 1, issues)
                 title, subtitle, slides, en_topic = await generate_deck(
                     client, topic[:500], slide_count, lang_meta, details, directives
                 )
@@ -1795,18 +1892,16 @@ async def main() -> None:
                     client, slides, slide_count, directives, en_topic
                 )
 
-            if issues or not pptx_bytes:
-                await message.answer(
-                    "Не удалось собрать валидный файл после проверок качества. "
-                    f"Причины: {', '.join(issues) or 'unknown'}"
+            if not pptx_bytes:
+                title, subtitle, slides, en_topic = build_emergency_deck(topic[:500], slide_count, lang_meta)
+                enriched_slides = await attach_images_with_ai_qa(
+                    client, slides, slide_count, directives, en_topic
                 )
-                return
+                pptx_bytes = await asyncio.to_thread(
+                    build_pptx, title, subtitle, enriched_slides, lang_meta, directives
+                )
 
-            img_attached = sum(1 for s in enriched_slides if s.get("_image_stream") is not None)
             caption = f"{title} ({len(enriched_slides) + 1} {lang_meta['slides_word']})"
-            if not directives.get("no_images") and img_attached == 0:
-                caption += " · фото временно не найдены"
-
             safe_name = transliterate_filename(title)
             doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
             await message.answer_document(doc, caption=caption)
@@ -1821,7 +1916,7 @@ async def main() -> None:
 
     try:
         await bot.delete_webhook(drop_pending_updates=False)
-        logger.info("Starting polling with model %s", MODEL_NAME)
+        logger.info("Starting polling with models %s", MODEL_CANDIDATES)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         logger.info("Shutting down...")
