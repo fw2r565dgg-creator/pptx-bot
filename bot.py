@@ -80,6 +80,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступ",
         "facts_heading": "Цікаві факти",
         "conclusion_heading": "Висновок",
+        "quiz_heading": "Контрольні запитання",
         "thanks_default": "Дякуємо за увагу!",
         "slides_word": "слайдів",
     },
@@ -94,6 +95,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступление",
         "facts_heading": "Интересные факты",
         "conclusion_heading": "Вывод",
+        "quiz_heading": "Контрольные вопросы",
         "thanks_default": "Спасибо за внимание!",
         "slides_word": "слайдов",
     },
@@ -108,6 +110,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Introduction",
         "facts_heading": "Interesting Facts",
         "conclusion_heading": "Conclusion",
+        "quiz_heading": "Review Questions",
         "thanks_default": "Thank you for your attention!",
         "slides_word": "slides",
     },
@@ -118,6 +121,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "intro_heading": "Einleitung",
         "facts_heading": "Interessante Fakten",
         "conclusion_heading": "Fazit",
+        "quiz_heading": "Kontrollfragen",
         "fact_label": "Schon gewusst",
         "default_title": "Präsentation",
         "default_subtitle": "Wichtige Ideen, Beispiele und Fakten",
@@ -129,6 +133,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "intro_heading": "Introduction",
         "facts_heading": "Faits marquants",
         "conclusion_heading": "Conclusion",
+        "quiz_heading": "Questions de contrôle",
         "fact_label": "Le saviez-vous",
         "default_title": "Présentation",
         "default_subtitle": "Idées clés, exemples et faits",
@@ -140,6 +145,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "intro_heading": "Introducción",
         "facts_heading": "Datos curiosos",
         "conclusion_heading": "Conclusión",
+        "quiz_heading": "Preguntas de repaso",
         "fact_label": "Dato curioso",
         "default_title": "Presentación",
         "default_subtitle": "Ideas clave, ejemplos y datos",
@@ -375,7 +381,6 @@ class GeminiGate:
 
 
 def expected_body_slides_count(slide_count: int) -> int:
-    """Количество слайдов после титульного, которое реально возвращает _normalize_strict_order."""
     clamped = clamp_slides(slide_count)
     if clamped <= 2:
         return 1
@@ -496,6 +501,27 @@ def parse_details_directives(details: str) -> dict:
 
     rainbow_bg = any(k in d for k in ("разноцвет", "rainbow", "разные фон", "разный фон"))
     include_thanks = any(k in d for k in ("спасибо", "внимание", "danke", "thank", "дякую", "увагу"))
+    require_quiz = any(
+        k in d
+        for k in (
+            "контрольн",
+            "вопрос",
+            "запитан",
+            "тест",
+            "quiz",
+            "questions",
+        )
+    )
+    illustrated_bg = any(
+        k in d
+        for k in (
+            "задний фон с рисунками",
+            "фон с рисунками",
+            "рисунк",
+            "ілюстрац",
+            "background illustrations",
+        )
+    )
 
     palette = dict(STYLE_PRESETS["modern_light"])
     preset_key = "modern_light"
@@ -536,6 +562,8 @@ def parse_details_directives(details: str) -> dict:
         "preset_key": preset_key,
         "rainbow_bg": rainbow_bg,
         "include_thanks": include_thanks,
+        "require_quiz": require_quiz,
+        "illustrated_bg": illustrated_bg,
         "palette": palette,
         "photo_theme": photo_theme,
         "no_images": no_images,
@@ -623,12 +651,7 @@ def _is_bad_image_url(url: str) -> bool:
     return any(w in low for w in BAD_IMAGE_WORDS)
 
 
-def _image_digest(raw_bytes: bytes) -> str:
-    return hashlib.sha256(raw_bytes).hexdigest()[:16]
-
-
 def _dhash_rgb(img: Image.Image, hash_size: int = 8) -> str:
-    """Разностный хеш (dHash) для отлова кропов и лёгкой обработки одинаковых фото."""
     gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
     px = list(gray.getdata())
     bits: list[str] = []
@@ -979,11 +1002,10 @@ async def attach_images_council(
     hash_lock = asyncio.Lock()
     seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/10.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/11.0"}
 
     enriched = [dict(s, _image_stream=None) for s in slides_data[:MAX_SLIDES]]
 
-    # Переиспользуем уже найденные кадры при ребилде, чтобы не тратить лимиты и время
     reused_indices: set[int] = set()
     if seed_streams:
         for i, item in enumerate(enriched):
@@ -1144,7 +1166,7 @@ def _normalize_strict_order(
         "role": "intro",
         "heading": lang_meta["intro_heading"],
         "lead": lang_meta["default_subtitle"],
-        "bullets": [lang_meta["default_bullet"]],
+        "bullets": [],
         "fact": "",
         "image_query": "",
     }
@@ -1152,7 +1174,7 @@ def _normalize_strict_order(
         "role": "facts",
         "heading": lang_meta["facts_heading"],
         "lead": "",
-        "bullets": [lang_meta["default_bullet"]],
+        "bullets": [],
         "fact": "",
         "image_query": "",
     }
@@ -1160,7 +1182,7 @@ def _normalize_strict_order(
         "role": "conclusion",
         "heading": lang_meta["conclusion_heading"],
         "lead": "",
-        "bullets": [lang_meta["default_bullet"]],
+        "bullets": [],
         "fact": "",
         "image_query": "",
     }
@@ -1174,87 +1196,83 @@ def _normalize_strict_order(
     return ([intro] + body[:content_needed] + [facts, conclusion])[: max(1, clamped - 1)]
 
 
-def build_emergency_deck(
-    topic: str, slide_count: int, lang_meta: dict[str, str]
-) -> tuple[str, str, list[dict], str]:
-    clamped = clamp_slides(slide_count)
-    content_needed = max(0, clamped - 1 - 3)
-    slides = [
-        {
-            "role": "intro",
-            "heading": lang_meta["intro_heading"],
-            "lead": topic,
-            "bullets": [lang_meta["default_bullet"]],
-            "fact": "",
-            "image_query": topic,
-        }
-    ]
-    for i in range(content_needed):
-        slides.append(
-            {
-                "role": "content",
-                "heading": f"{topic} — {i + 1}",
-                "lead": "",
-                "bullets": [lang_meta["default_bullet"]],
-                "fact": "",
-                "image_query": topic,
-            }
-        )
-    slides.append(
-        {
-            "role": "facts",
-            "heading": lang_meta["facts_heading"],
-            "lead": "",
-            "bullets": [lang_meta["default_bullet"]],
-            "fact": "",
-            "image_query": "",
-        }
-    )
-    slides.append(
-        {
-            "role": "conclusion",
-            "heading": lang_meta["conclusion_heading"],
-            "lead": "",
-            "bullets": [lang_meta["default_bullet"]],
-            "fact": "",
-            "image_query": "",
-        }
-    )
-    return (
-        f"{topic}: {lang_meta['default_title']}",
-        lang_meta["default_subtitle"],
-        _normalize_strict_order(slides, lang_meta, clamped),
-        topic,
-    )
+def _check_language_match(text: str, lang_meta: dict[str, str]) -> bool:
+    iso = (lang_meta.get("iso") or "").lower()
+    sample = (text or "").strip()
+    if not sample:
+        return True
+    if iso == "uk":
+        # Если в тексте явно преобладает русский (есть «ы/э/ъ» и нет «і/ї/є»), помечаем как несовпадение
+        has_uk = bool(re.search(r"[іїєґІЇЄҐ]", sample))
+        has_ru_only = bool(re.search(r"[ыэъЫЭЪ]", sample))
+        if has_ru_only and not has_uk:
+            return False
+    return True
 
 
-def verify_deck_strict(title: str, slides: list[dict], expected_count: int) -> list[str]:
+def verify_presentation_requirements(
+    title: str,
+    subtitle: str,
+    slides: list[dict],
+    pptx_bytes: bytes,
+    expected_count: int,
+    lang_meta: dict[str, str],
+    directives: dict,
+) -> list[str]:
+    """Строгая проверка соответствия презентации требованиям перед отправкой."""
     issues: list[str] = []
     expected_body = expected_body_slides_count(expected_count)
     if len(slides) != expected_body:
         issues.append(f"body_slide_count:{len(slides)}!={expected_body}")
     if not _clean_text_line(title):
         issues.append("empty_title")
+    if not _check_language_match(f"{title} {subtitle}", lang_meta):
+        issues.append("title_language_mismatch")
+
+    default_bullet = lang_meta["default_bullet"].lower()
+    all_text_parts: list[str] = [title, subtitle]
+
     for idx, s in enumerate(slides, start=1):
-        if not str(s.get("heading") or "").strip() or not (s.get("bullets") or []):
+        heading = str(s.get("heading") or "").strip()
+        bullets = [str(b).strip() for b in (s.get("bullets") or []) if str(b).strip()]
+        if not heading or not bullets:
             issues.append(f"empty_slide_{idx}")
+            continue
+        if any(b.lower() == default_bullet for b in bullets):
+            issues.append(f"placeholder_bullet_slide_{idx}")
+        if sum(len(b) for b in bullets) < 40:
+            issues.append(f"thin_content_slide_{idx}")
+        if not _check_language_match(f"{heading} {' '.join(bullets)}", lang_meta):
+            issues.append(f"language_mismatch_slide_{idx}")
         stream = s.get("_image_stream")
         if stream is not None and (not hasattr(stream, "getbuffer") or stream.getbuffer().nbytes == 0):
             issues.append(f"empty_image_slide_{idx}")
-    return issues
+        all_text_parts.extend([heading, str(s.get("lead") or ""), *bullets])
 
+    if directives.get("require_quiz"):
+        joined = " ".join(all_text_parts).lower()
+        if "?" not in joined and not any(
+            k in joined for k in ("запитан", "вопрос", "quiz", "питання")
+        ):
+            issues.append("missing_review_questions")
 
-def verify_pptx_bytes(pptx_bytes: bytes, expected_count: int) -> list[str]:
+    if not directives.get("no_images"):
+        img_count = sum(1 for s in slides if s.get("_image_stream") is not None)
+        if img_count == 0:
+            issues.append("no_verified_images")
+
     if not pptx_bytes or len(pptx_bytes) < 2000:
-        return ["pptx_too_small"]
-    try:
-        prs = Presentation(io.BytesIO(pptx_bytes))
-    except Exception as exc:
-        return [f"pptx_corrupt:{exc}"]
-    expected_total = 1 + expected_body_slides_count(expected_count)
-    if len(prs.slides) != expected_total:
-        return [f"pptx_slide_count:{len(prs.slides)}!={expected_total}"]
-    return []
+        issues.append("pptx_too_small")
+    else:
+        try:
+            prs = Presentation(io.BytesIO(pptx_bytes))
+            expected_total = 1 + expected_body
+            if len(prs.slides) != expected_total:
+                issues.append(f"pptx_slide_count:{len(prs.slides)}!={expected_total}")
+        except Exception as exc:
+            issues.append(f"pptx_corrupt:{exc}")
+
+    return issues
 
 
 def build_pptx(
@@ -1268,6 +1286,7 @@ def build_pptx(
     verbosity = directives["verbosity"]
     rainbow_bg = bool(directives.get("rainbow_bg"))
     include_thanks = bool(directives.get("include_thanks"))
+    illustrated_bg = bool(directives.get("illustrated_bg"))
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -1326,6 +1345,22 @@ def build_pptx(
         s_bg.fill.fore_color.rgb = slide_pal["slide_bg"]
         s_bg.line.fill.background()
 
+        if illustrated_bg and img_stream is not None:
+            try:
+                img_stream.seek(0)
+                bg_pic = slide.shapes.add_picture(
+                    img_stream, Inches(0), Inches(0), width=Inches(13.333), height=Inches(7.5)
+                )
+                # Отправляем на задний план и накрываем полупрозрачной вуалью для читаемости текста
+                slide.shapes._spTree.remove(bg_pic._element)
+                slide.shapes._spTree.insert(2, bg_pic._element)
+                veil = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
+                veil.fill.solid()
+                veil.fill.fore_color.rgb = slide_pal["slide_bg"]
+                veil.line.fill.background()
+            except Exception as exc:
+                logger.warning("background picture failed on slide %d: %s", idx, exc)
+
         top_bar = slide.shapes.add_shape(1, Inches(0.7), Inches(0.42), Inches(0.12), Inches(0.72))
         top_bar.fill.solid()
         top_bar.fill.fore_color.rgb = slide_pal["accent"]
@@ -1341,15 +1376,13 @@ def build_pptx(
         tp.font.bold = True
         tp.font.color.rgb = slide_pal["text_fg"]
 
-        clean_bullets = (
-            [
-                b[:bullet_limit]
-                for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or []))
-                if b
-            ][:max_bullets]
-            or [lang_meta["default_bullet"]]
-        )
-        text_width = Inches(6.55) if img_stream is not None else Inches(11.8)
+        clean_bullets = [
+            b[:bullet_limit]
+            for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or []))
+            if b
+        ][:max_bullets]
+        use_side_photo = img_stream is not None and not illustrated_bg
+        text_width = Inches(6.55) if use_side_photo else Inches(11.8)
         y_cursor = Inches(1.35)
 
         if lead:
@@ -1372,7 +1405,7 @@ def build_pptx(
         for b_idx, bullet in enumerate(clean_bullets):
             bp = b_tf.paragraphs[0] if b_idx == 0 else b_tf.add_paragraph()
             bp.text = f"▪ {bullet}"
-            bp.font.size = bullet_pt if img_stream is None else Pt(max(14, int(bullet_pt.pt) - 1))
+            bp.font.size = bullet_pt if not use_side_photo else Pt(max(14, int(bullet_pt.pt) - 1))
             bp.font.color.rgb = slide_pal["text_fg"]
             bp.space_after = Pt(8 if verbosity == "detailed" else 10)
 
@@ -1406,7 +1439,7 @@ def build_pptx(
             tp_end.font.bold = True
             tp_end.font.color.rgb = slide_pal["text_fg"]
 
-        if img_stream is not None:
+        if use_side_photo:
             try:
                 img_stream.seek(0)
                 slide.shapes.add_picture(
@@ -1443,23 +1476,27 @@ async def generate_deck(
     lang_meta: dict[str, str],
     details: str,
     directives: dict,
+    strict_retry_note: str = "",
 ) -> tuple[str, str, list[dict], str]:
     content_slides = max(0, slide_count - 4)
     bullets_hint = "5-7 detailed points" if directives["verbosity"] == "detailed" else "3-5 concise points"
+    quiz_req = (
+        f" Include 3-4 engaging review questions in '{lang_meta['quiz_heading']}' "
+        f"inside the conclusion or facts slide."
+        if directives.get("require_quiz")
+        else ""
+    )
     prompt = (
         f"Create a presentation JSON for topic «{topic}» {lang_meta['prompt_lang']}. "
-        f"Verbosity: {directives['verbosity']} ({bullets_hint}). Details: {details or 'none'}. "
+        f"Verbosity: {directives['verbosity']} ({bullets_hint}). Details: {details or 'none'}.{quiz_req} "
         f"Strict order: 1 intro ('{lang_meta['intro_heading']}'), {content_slides} content, "
         f"1 facts ('{lang_meta['facts_heading']}'), 1 conclusion ('{lang_meta['conclusion_heading']}'). "
+        f"{strict_retry_note}"
         'Return ONLY JSON: {"title":"...","subtitle":"...","slides":[{"role":"intro","heading":"...","lead":"...","bullets":["..."],"fact":"...","image_query":"short english photo query"}]}'
     )
-    try:
-        raw = await _call_gemini_with_retries(gate, prompt, 0.65, 4)
-        title, subtitle, raw_slides = _parse_deck_json(raw, topic)
-        return title, subtitle, _normalize_strict_order(raw_slides, lang_meta, slide_count), topic
-    except Exception as exc:
-        logger.warning("Deck generation fallback (%s)", exc)
-        return build_emergency_deck(topic, slide_count, lang_meta)
+    raw = await _call_gemini_with_retries(gate, prompt, 0.55 if strict_retry_note else 0.65, 4)
+    title, subtitle, raw_slides = _parse_deck_json(raw, topic)
+    return title, subtitle, _normalize_strict_order(raw_slides, lang_meta, slide_count), topic
 
 
 async def start_http_server() -> web.AppRunner:
@@ -1661,7 +1698,7 @@ async def main() -> None:
         budget_s = calc_deck_budget(slide_count, details)
         deadline = Deadline(started_at=time.monotonic(), budget_s=budget_s)
         wait_msg = await message.answer(
-            f"Собираю презентацию (лимит до {int(budget_s)}с): {topic} "
+            f"Собираю и проверяю презентацию (лимит до {int(budget_s)}с): {topic} "
             f"({slide_count} {lang_meta['slides_word']})..."
         )
 
@@ -1680,34 +1717,38 @@ async def main() -> None:
 
         hb_task = asyncio.create_task(_heartbeat())
         try:
-            title, subtitle, slides, en_topic = await generate_deck(
-                gate, topic[:500], slide_count, lang_meta, details, directives
-            ) if False else (None, None, None, None)
             directives = parse_details_directives(details)
-            title, subtitle, slides, en_topic = await generate_deck(
-                gate, topic[:500], slide_count, lang_meta, details, directives
-            )
-            enriched = await attach_images_council(
-                gate, slides, slide_count, directives, en_topic, deadline
-            )
-            pptx_bytes = await asyncio.to_thread(
-                build_pptx, title, subtitle, enriched, lang_meta, directives
-            )
-            issues = verify_deck_strict(title, enriched, slide_count) + verify_pptx_bytes(
-                pptx_bytes, slide_count
-            )
-            if issues:
-                logger.warning("Deck issues after build: %s", issues)
-                seed_streams: dict[str, io.BytesIO] = {}
-                for s in enriched:
-                    st = s.get("_image_stream")
-                    if st is not None:
-                        role = str(s.get("role") or "content").lower()
-                        key = f"{role}:{(s.get('heading') or '').strip().lower()}"
-                        seed_streams[key] = st
-                title, subtitle, slides, en_topic = build_emergency_deck(
-                    topic[:500], slide_count, lang_meta
+            seed_streams: dict[str, io.BytesIO] = {}
+            title = ""
+            subtitle = ""
+            enriched: list[dict] = []
+            pptx_bytes = b""
+            issues: list[str] = ["not_started"]
+
+            for attempt in range(2):
+                retry_note = (
+                    ""
+                    if attempt == 0
+                    else (
+                        f"PREVIOUS ATTEMPT FAILED CHECKS: {', '.join(issues)}. "
+                        "Fix every issue strictly, keep exact language, fill all bullets with real facts."
+                    )
                 )
+                try:
+                    title, subtitle, slides, en_topic = await generate_deck(
+                        gate,
+                        topic[:500],
+                        slide_count,
+                        lang_meta,
+                        details,
+                        directives,
+                        strict_retry_note=retry_note,
+                    )
+                except Exception as exc:
+                    logger.warning("Deck generation failed on attempt %d: %s", attempt + 1, exc)
+                    issues = [f"generation_error:{exc}"]
+                    continue
+
                 enriched = await attach_images_council(
                     gate,
                     slides,
@@ -1717,20 +1758,32 @@ async def main() -> None:
                     deadline,
                     seed_streams=seed_streams,
                 )
+                for s in enriched:
+                    st = s.get("_image_stream")
+                    if st is not None:
+                        role = str(s.get("role") or "content").lower()
+                        seed_streams[f"{role}:{(s.get('heading') or '').strip().lower()}"] = st
+
                 pptx_bytes = await asyncio.to_thread(
                     build_pptx, title, subtitle, enriched, lang_meta, directives
                 )
-                issues = verify_deck_strict(title, enriched, slide_count) + verify_pptx_bytes(
-                    pptx_bytes, slide_count
+                issues = verify_presentation_requirements(
+                    title, subtitle, enriched, pptx_bytes, slide_count, lang_meta, directives
                 )
-                if issues:
-                    logger.error("Deck issues persisted after rebuild: %s", issues)
+                if not issues:
+                    break
+                logger.warning("Attempt %d failed verification: %s", attempt + 1, issues)
+
+            if issues:
+                await message.answer(
+                    "Презентация **не отправлена**, так как не прошла проверку требований:\n"
+                    + "\n".join(f"• {item}" for item in issues)
+                )
+                return
 
             img_attached = sum(1 for s in enriched if s.get("_image_stream") is not None)
             caption = f"{title} ({len(enriched) + 1} {lang_meta['slides_word']})"
-            if not directives.get("no_images") and img_attached == 0:
-                caption += " · фото временно не найдены"
-            elif img_attached > 0:
+            if img_attached > 0:
                 caption += f" · фото: {img_attached}"
             doc = BufferedInputFile(pptx_bytes, filename=f"{transliterate_filename(title)}.pptx")
             await message.answer_document(doc, caption=caption)
