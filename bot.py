@@ -83,6 +83,71 @@ LANG_META: dict[str, dict[str, str]] = {
     },
 }
 
+STYLE_PRESETS: dict[str, dict] = {
+    "modern_light": {
+        "title_bg": RGBColor(18, 24, 38),
+        "title_fg": RGBColor(255, 255, 255),
+        "title_sub": RGBColor(191, 219, 254),
+        "slide_bg": RGBColor(248, 250, 252),
+        "accent": RGBColor(59, 130, 246),
+        "text_fg": RGBColor(15, 23, 42),
+        "muted_fg": RGBColor(71, 85, 105),
+        "fact_bg": RGBColor(226, 232, 240),
+        "label": "Современный светлый",
+    },
+    "dark_neon": {
+        "title_bg": RGBColor(10, 12, 24),
+        "title_fg": RGBColor(244, 247, 255),
+        "title_sub": RGBColor(103, 232, 249),
+        "slide_bg": RGBColor(15, 19, 36),
+        "accent": RGBColor(34, 211, 238),
+        "text_fg": RGBColor(226, 232, 240),
+        "muted_fg": RGBColor(148, 163, 184),
+        "fact_bg": RGBColor(30, 41, 59),
+        "label": "Тёмный неон",
+    },
+    "corporate": {
+        "title_bg": RGBColor(20, 40, 75),
+        "title_fg": RGBColor(255, 255, 255),
+        "title_sub": RGBColor(203, 213, 225),
+        "slide_bg": RGBColor(250, 251, 253),
+        "accent": RGBColor(29, 78, 216),
+        "text_fg": RGBColor(17, 24, 39),
+        "muted_fg": RGBColor(75, 85, 99),
+        "fact_bg": RGBColor(219, 234, 254),
+        "label": "Деловой",
+    },
+    "emerald_nature": {
+        "title_bg": RGBColor(16, 46, 38),
+        "title_fg": RGBColor(240, 253, 250),
+        "title_sub": RGBColor(167, 243, 208),
+        "slide_bg": RGBColor(244, 250, 247),
+        "accent": RGBColor(16, 185, 129),
+        "text_fg": RGBColor(15, 36, 29),
+        "muted_fg": RGBColor(64, 92, 81),
+        "fact_bg": RGBColor(209, 250, 229),
+        "label": "Природный зелёный",
+    },
+    "pastel_warm": {
+        "title_bg": RGBColor(67, 46, 62),
+        "title_fg": RGBColor(255, 248, 245),
+        "title_sub": RGBColor(253, 214, 227),
+        "slide_bg": RGBColor(255, 250, 247),
+        "accent": RGBColor(236, 72, 153),
+        "text_fg": RGBColor(45, 31, 41),
+        "muted_fg": RGBColor(115, 86, 105),
+        "fact_bg": RGBColor(252, 231, 243),
+        "label": "Тёплый пастельный",
+    },
+}
+
+DETAIL_PRESETS: dict[str, tuple[str, str]] = {
+    "compact": ("Кратко", "очень сжато, по 2-3 коротких тезиса без воды, без длинных вступлений"),
+    "detailed": ("Подробно", "максимум конкретики, цифр, примеров и развёрнутых тезисов"),
+    "dark": ("Тёмный фон", "тёмный фон, стиль неон, лаконичные подписи"),
+    "business": ("Деловой", "деловой стиль, строгий фон, акценты на метриках и выводах"),
+}
+
 user_slide_counts: dict[int, int] = {}
 user_languages: dict[int, str] = {}
 user_details: dict[int, str] = {}
@@ -126,6 +191,10 @@ def build_controls_keyboard(
         )
         for code, meta in LANG_META.items()
     ]
+    preset_row = [
+        InlineKeyboardButton(text=label, callback_data=f"preset:{key}")
+        for key, (label, _) in DETAIL_PRESETS.items()
+    ]
     details_row = [
         InlineKeyboardButton(
             text="✓ Детали заданы (изменить)" if has_details else "+ Добавить детали",
@@ -133,7 +202,67 @@ def build_controls_keyboard(
         ),
         InlineKeyboardButton(text="Сбросить детали", callback_data="details:clear"),
     ]
-    return InlineKeyboardMarkup(inline_keyboard=[slide_row, lang_row, details_row])
+    return InlineKeyboardMarkup(inline_keyboard=[slide_row, lang_row, preset_row, details_row])
+
+
+def parse_details_directives(details: str) -> dict:
+    d = (details or "").lower()
+
+    # Объём текста
+    verbosity = "normal"
+    if any(k in d for k in ("сжат", "корот", "минимум", "стисло", "коротко", "brief", "short", "concise")):
+        verbosity = "compact"
+    elif any(k in d for k in ("подроб", "развёрн", "развернут", "детальн", "максимум текст", "детально", "detailed")):
+        verbosity = "detailed"
+
+    # Стиль и фон
+    preset_key = "modern_light"
+    if any(k in d for k in ("неон", "кибер", "neon", "cyber")):
+        preset_key = "dark_neon"
+    elif any(k in d for k in ("делов", "офис", "корпорат", "бизнес", "business", "corporate")):
+        preset_key = "corporate"
+    elif any(k in d for k in ("зелен", "природ", "эко", "лес", "nature", "green", "eco")):
+        preset_key = "emerald_nature"
+    elif any(k in d for k in ("пастел", "розов", "нежный", "pastel", "warm")):
+        preset_key = "pastel_warm"
+    elif any(k in d for k in ("тёмн", "темн", "чёрн", "черн", "dark", "black")):
+        preset_key = "dark_neon" if "неон" in d else "corporate"
+
+    palette = dict(STYLE_PRESETS[preset_key])
+    if any(k in d for k in ("светл", "белый фон", "light bg", "white bg")) and preset_key == "corporate":
+        palette["slide_bg"] = RGBColor(248, 250, 252)
+        palette["text_fg"] = RGBColor(15, 23, 42)
+        palette["fact_bg"] = RGBColor(226, 232, 240)
+    if any(k in d for k in ("тёмн", "темн", "dark")) and "bg" not in d:
+        if preset_key == "modern_light":
+            palette["slide_bg"] = RGBColor(20, 26, 38)
+            palette["text_fg"] = RGBColor(241, 245, 249)
+            palette["muted_fg"] = RGBColor(148, 163, 184)
+            palette["fact_bg"] = RGBColor(30, 41, 59)
+
+    # Своя тематика фото из деталей
+    photo_theme = ""
+    m_photo = re.search(
+        r"(?:фото|картинк\w*|изображен\w*|фонов\w*\s+фото|images?|photos?)\s+"
+        r"(?:в\s+стиле\s+|с\s+тематик\w*\s+|только\s+|на\s+тему\s+)?([a-zа-яёіїєґ0-9 ,_-]{2,60})",
+        d,
+    )
+    if m_photo:
+        raw_p = m_photo.group(1)
+        raw_p = re.split(r"[|;\n]|(?:фон|стиль|сжат|корот|подроб)", raw_p)[0].strip(" ,.-")
+        if raw_p and raw_p not in ("в", "на", "из", "с", "по", "не", "нет"):
+            photo_theme = raw_p
+
+    # Отключить фото, если явно попросили
+    no_images = any(k in d for k in ("без фото", "без картинок", "только текст", "no images", "text only"))
+
+    return {
+        "verbosity": verbosity,
+        "preset_key": preset_key,
+        "palette": palette,
+        "photo_theme": photo_theme,
+        "no_images": no_images,
+    }
 
 
 def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, int, str, str]:
@@ -145,11 +274,14 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
     inline_details = ""
     main_part = text
 
-    # Поддержка формата: "Тема 6 слайдов | детали..." или "Тема; детали: ..."
     if "|" in text:
         main_part, inline_details = text.split("|", maxsplit=1)
     else:
-        m_det = re.search(r"(?:^|[\n;])\s*(?:детал[іиь]|details?)\s*[:=-]\s*(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
+        m_det = re.search(
+            r"(?:^|[\n;])\s*(?:детал[іиь]|details?)\s*[:=-]\s*(.+)$",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
         if m_det:
             inline_details = m_det.group(1)
             main_part = text[: m_det.start()]
@@ -188,7 +320,7 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
     lang_code = found_lang if found_lang is not None else default_lang
 
     parts_details = [p.strip() for p in (saved_details, inline_details.strip()) if p.strip()]
-    details = " | ".join(parts_details)[:500]
+    details = " | ".join(parts_details)[:600]
     return topic, slide_count, lang_code, details
 
 
@@ -241,7 +373,6 @@ async def _fetch_commons_image(session: ClientSession, query: str) -> io.BytesIO
     )
     async with session.get(url) as resp:
         if resp.status != 200:
-            logger.warning("Wikimedia status %s for query=%r", resp.status, query)
             return None
         data = await resp.json(content_type=None)
 
@@ -302,32 +433,36 @@ async def fetch_image_for_query(session: ClientSession, query: str) -> io.BytesI
     q = _sanitize_query(query)
     if not q:
         return None
-
     try:
         stream = await _fetch_commons_image(session, q)
         if stream is not None:
-            logger.info("Image found on Wikimedia Commons for query=%r", q)
             return stream
-
-        stream = await _fetch_wikipedia_fallback_image(session, q)
-        if stream is not None:
-            logger.info("Image found on Wikipedia fallback for query=%r", q)
-            return stream
-
-        logger.warning("No usable image found for query=%r", q)
+        return await _fetch_wikipedia_fallback_image(session, q)
     except Exception as exc:
         logger.warning("Image search error for query=%r: %s", q, exc)
     return None
 
 
-async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> list[dict]:
+async def attach_images_to_slides(
+    slides_data: list[dict], max_images: int, directives: dict
+) -> list[dict]:
+    if directives.get("no_images"):
+        enriched = []
+        for item in (slides_data or [])[:MAX_SLIDES]:
+            if isinstance(item, dict):
+                copy_item = dict(item)
+                copy_item["_image_stream"] = None
+                enriched.append(copy_item)
+        return enriched
+
     timeout = ClientTimeout(total=15)
     headers = {
-        "User-Agent": "pptx-telegram-bot/1.4 (https://github.com/fw2r565dgg-creator/pptx-bot)"
+        "User-Agent": "pptx-telegram-bot/1.5 (https://github.com/fw2r565dgg-creator/pptx-bot)"
     }
     enriched: list[dict] = []
     images_added = 0
     limit_images = max(2, min(8, (max_images * 2 + 2) // 3))
+    photo_theme = (directives.get("photo_theme") or "").strip()
 
     async with ClientSession(timeout=timeout, headers=headers) as session:
         for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
@@ -336,25 +471,18 @@ async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> l
             copy_item = dict(item)
             raw_query = str(copy_item.get("image_query") or "").strip()
             fallback_query = str(copy_item.get("heading") or "").strip()
-            query = raw_query or (fallback_query if images_added < 2 else "")
+            query = f"{photo_theme} {raw_query}".strip() if photo_theme else (raw_query or fallback_query)
             copy_item["_image_stream"] = None
 
             if query and images_added < limit_images:
                 stream = await fetch_image_for_query(session, query)
-                if stream is None and raw_query and fallback_query:
+                if stream is None and photo_theme and raw_query:
+                    stream = await fetch_image_for_query(session, raw_query)
+                if stream is None and fallback_query:
                     stream = await fetch_image_for_query(session, fallback_query)
                 if stream is not None:
                     copy_item["_image_stream"] = stream
                     images_added += 1
-            else:
-                logger.info(
-                    "Slide %d skipped image (query=%r, added=%d/%d)",
-                    idx,
-                    query,
-                    images_added,
-                    limit_images,
-                )
-
             enriched.append(copy_item)
 
     logger.info("Total images attached: %d of %d slides", images_added, len(enriched))
@@ -363,8 +491,6 @@ async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> l
 
 def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) -> list[dict]:
     meta = LANG_META[normalize_lang(lang_code)]
-    normalized: list[dict] = []
-
     intro_slide: dict | None = None
     facts_slide: dict | None = None
     conclusion_slide: dict | None = None
@@ -435,30 +561,28 @@ def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) ->
         marker = f"{meta['details_label']}: {details}"
         if marker not in c_bullets:
             c_bullets.append(marker)
-        conclusion_slide["bullets"] = c_bullets[:5]
+        conclusion_slide["bullets"] = c_bullets[:6]
 
-    normalized.append(intro_slide)
-    normalized.extend(body_slides)
-    normalized.append(facts_slide)
-    normalized.append(conclusion_slide)
+    normalized = [intro_slide] + body_slides + [facts_slide, conclusion_slide]
     return normalized[:MAX_SLIDES]
 
 
 def build_pptx(
-    title: str, subtitle: str, slides_data: list[dict], lang_code: str, details: str = ""
+    title: str,
+    subtitle: str,
+    slides_data: list[dict],
+    lang_code: str,
+    details: str,
+    directives: dict,
 ) -> bytes:
     meta = LANG_META[normalize_lang(lang_code)]
+    palette = directives["palette"]
+    verbosity = directives["verbosity"]
+
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     blank = prs.slide_layouts[6]
-
-    dark_bg = RGBColor(18, 24, 38)
-    light_bg = RGBColor(248, 250, 252)
-    accent = RGBColor(59, 130, 246)
-    text_dark = RGBColor(15, 23, 42)
-    text_muted = RGBColor(71, 85, 105)
-    fact_bg = RGBColor(226, 232, 240)
 
     safe_title = (title or meta["default_title"]).strip()[:120]
     safe_subtitle = (subtitle or meta["default_subtitle"]).strip()[:180]
@@ -467,12 +591,12 @@ def build_pptx(
     slide = prs.slides.add_slide(blank)
     bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
     bg.fill.solid()
-    bg.fill.fore_color.rgb = dark_bg
+    bg.fill.fore_color.rgb = palette["title_bg"]
     bg.line.fill.background()
 
     bar = slide.shapes.add_shape(1, Inches(0.9), Inches(2.05), Inches(1.4), Inches(0.1))
     bar.fill.solid()
-    bar.fill.fore_color.rgb = accent
+    bar.fill.fore_color.rgb = palette["accent"]
     bar.line.fill.background()
 
     box = slide.shapes.add_textbox(Inches(0.9), Inches(2.35), Inches(11.5), Inches(2.3))
@@ -482,7 +606,7 @@ def build_pptx(
     p.text = safe_title
     p.font.size = Pt(44)
     p.font.bold = True
-    p.font.color.rgb = RGBColor(255, 255, 255)
+    p.font.color.rgb = palette["title_fg"]
 
     sub_box = slide.shapes.add_textbox(Inches(0.9), Inches(4.55), Inches(10.8), Inches(1.3))
     stf = sub_box.text_frame
@@ -490,7 +614,7 @@ def build_pptx(
     sp = stf.paragraphs[0]
     sp.text = safe_subtitle
     sp.font.size = Pt(22)
-    sp.font.color.rgb = RGBColor(191, 219, 254)
+    sp.font.color.rgb = palette["title_sub"]
 
     if details:
         det_box = slide.shapes.add_textbox(Inches(0.9), Inches(6.0), Inches(11.2), Inches(0.9))
@@ -499,15 +623,18 @@ def build_pptx(
         dp = dtf.paragraphs[0]
         dp.text = f"{meta['details_label']}: {details[:200]}"
         dp.font.size = Pt(15)
-        dp.font.color.rgb = RGBColor(148, 163, 184)
+        dp.font.color.rgb = palette["title_sub"]
 
     total_slides = len(slides_data or [])
+    max_bullets = 3 if verbosity == "compact" else (6 if verbosity == "detailed" else 5)
+    bullet_pt = Pt(21 if verbosity == "compact" else (17 if verbosity == "detailed" else 19))
+
     for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
         if not isinstance(item, dict):
             continue
         heading = str(item.get("heading") or f"{idx}").strip()[:120]
-        lead = str(item.get("lead") or "").strip()[:240]
-        fact = str(item.get("fact") or "").strip()[:220]
+        lead = "" if verbosity == "compact" else str(item.get("lead") or "").strip()[:240]
+        fact = "" if verbosity == "compact" else str(item.get("fact") or "").strip()[:220]
         bullets = item.get("bullets")
         if not isinstance(bullets, list):
             bullets = []
@@ -515,12 +642,12 @@ def build_pptx(
         slide = prs.slides.add_slide(blank)
         s_bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
         s_bg.fill.solid()
-        s_bg.fill.fore_color.rgb = light_bg
+        s_bg.fill.fore_color.rgb = palette["slide_bg"]
         s_bg.line.fill.background()
 
         top_bar = slide.shapes.add_shape(1, Inches(0.7), Inches(0.42), Inches(0.12), Inches(0.72))
         top_bar.fill.solid()
-        top_bar.fill.fore_color.rgb = accent
+        top_bar.fill.fore_color.rgb = palette["accent"]
         top_bar.line.fill.background()
 
         t_box = slide.shapes.add_textbox(Inches(0.98), Inches(0.35), Inches(10.6), Inches(0.9))
@@ -530,16 +657,16 @@ def build_pptx(
         tp.text = heading
         tp.font.size = Pt(29)
         tp.font.bold = True
-        tp.font.color.rgb = text_dark
+        tp.font.color.rgb = palette["text_fg"]
 
         num_box = slide.shapes.add_textbox(Inches(11.6), Inches(0.45), Inches(1.1), Inches(0.5))
         np = num_box.text_frame.paragraphs[0]
         np.text = f"{idx + 1}/{total_slides + 1}"
         np.font.size = Pt(16)
-        np.font.color.rgb = text_muted
+        np.font.color.rgb = palette["muted_fg"]
 
         img_stream: io.BytesIO | None = item.get("_image_stream")
-        clean_bullets = [str(b).strip()[:280] for b in bullets if str(b).strip()][:5]
+        clean_bullets = [str(b).strip()[:280] for b in bullets if str(b).strip()][:max_bullets]
         if not clean_bullets:
             clean_bullets = [meta["default_bullet"]]
 
@@ -554,25 +681,24 @@ def build_pptx(
             lp.text = lead
             lp.font.size = Pt(18)
             lp.font.italic = True
-            lp.font.color.rgb = text_muted
+            lp.font.color.rgb = palette["muted_fg"]
             y_cursor += Inches(0.72)
 
         bullets_height = Inches(3.45 if fact else 4.55) if lead else Inches(4.15 if fact else 5.2)
         b_box = slide.shapes.add_textbox(Inches(0.7), y_cursor, text_width, bullets_height)
         b_tf = b_box.text_frame
         b_tf.word_wrap = True
-        bullet_size = Pt(18 if img_stream is not None else 20)
         for b_idx, bullet in enumerate(clean_bullets):
             bp = b_tf.paragraphs[0] if b_idx == 0 else b_tf.add_paragraph()
             bp.text = f"▪ {bullet}"
-            bp.font.size = bullet_size
-            bp.font.color.rgb = text_dark
-            bp.space_after = Pt(11)
+            bp.font.size = bullet_pt if img_stream is None else Pt(max(16, int(bullet_pt.pt) - 1))
+            bp.font.color.rgb = palette["text_fg"]
+            bp.space_after = Pt(12 if verbosity == "compact" else 10)
 
         if fact:
             f_card = slide.shapes.add_shape(1, Inches(0.7), Inches(6.28), text_width, Inches(0.78))
             f_card.fill.solid()
-            f_card.fill.fore_color.rgb = fact_bg
+            f_card.fill.fore_color.rgb = palette["fact_bg"]
             f_card.line.fill.background()
 
             f_box = slide.shapes.add_textbox(
@@ -584,7 +710,7 @@ def build_pptx(
             fp.text = f"{meta['fact_label']}: {fact}"
             fp.font.size = Pt(14)
             fp.font.bold = True
-            fp.font.color.rgb = text_dark
+            fp.font.color.rgb = palette["text_fg"]
 
         if img_stream is not None:
             try:
@@ -626,42 +752,56 @@ def _parse_deck_json(raw_text: str, fallback_topic: str) -> tuple[str, str, list
 
 
 async def generate_deck(
-    client: genai.Client, topic: str, slide_count: int, lang_code: str, details: str = ""
+    client: genai.Client,
+    topic: str,
+    slide_count: int,
+    lang_code: str,
+    details: str,
+    directives: dict,
 ) -> tuple[str, str, list[dict]]:
     meta = LANG_META[normalize_lang(lang_code)]
     content_slides = max(1, slide_count - 4)
-    image_hint_slides = max(2, min(8, (slide_count * 2 + 2) // 3))
+    image_hint_slides = 0 if directives.get("no_images") else max(2, min(8, (slide_count * 2 + 2) // 3))
+
+    verbosity_rule = {
+        "compact": "CRITICAL: Keep text VERY concise and compressed. 2-3 short bullets per slide (6-11 words each), empty lead/fact if possible.",
+        "detailed": "CRITICAL: Provide rich, detailed text. 5-6 substantive bullets per slide (18-28 words each) with metrics, comparisons, and examples.",
+        "normal": "Provide 4-5 substantive bullets per slide (12-22 words each) with concrete examples and cause-and-effect.",
+    }[directives["verbosity"]]
+
+    photo_rule = (
+        f"CRITICAL photo theme: all image_query values MUST relate to «{directives['photo_theme']}» combined with the slide topic."
+        if directives.get("photo_theme")
+        else "For image_query, use short English keywords (2-4 words for Wikimedia)."
+    )
 
     details_block = (
-        f"User extra details / requirements (MUST be incorporated into the deck and conclusion): {details}.\n"
+        f"MANDATORY USER DETAILS (must strictly shape style, text density, tone, and conclusion): {details}.\n"
         if details
         else ""
     )
 
     prompt = (
-        f"You are an editor creating engaging presentations. Create a deep, vivid, clear presentation "
-        f"about: «{topic}». Write ALL text fields (title, subtitle, heading, lead, bullets, fact) "
-        f"{meta['prompt_lang']}. Avoid generic filler; include concrete examples, comparisons, and cause-and-effect.\n"
+        f"You are an editor creating presentations. Topic: «{topic}». "
+        f"Write ALL text fields in {meta['prompt_lang']}. {verbosity_rule}\n"
         f"{details_block}"
         "Follow this STRICT slide order in `slides`:\n"
-        f"1) 1 slide with role='intro' (heading='{meta['intro_heading']}' or localized intro).\n"
-        f"2) {content_slides} slides with role='content' (main sections, examples, comparisons).\n"
-        f"3) 1 slide with role='facts' (heading='{meta['facts_heading']}' with 4-5 standout facts).\n"
-        f"4) 1 slide with role='conclusion' (heading='{meta['conclusion_heading']}' with final takeaway and extra details if provided).\n"
-        "Return ONLY valid JSON without markdown fences or explanations:\n"
-        '{"title": "Catchy title", "subtitle": "Short 1-line subtitle", '
+        f"1) 1 slide with role='intro' (heading='{meta['intro_heading']}').\n"
+        f"2) {content_slides} slides with role='content'.\n"
+        f"3) 1 slide with role='facts' (heading='{meta['facts_heading']}').\n"
+        f"4) 1 slide with role='conclusion' (heading='{meta['conclusion_heading']}', incorporating user details/ending).\n"
+        "Return ONLY valid JSON:\n"
+        '{"title": "...", "subtitle": "...", '
         '"slides": [{"role": "intro", "heading": "...", "lead": "...", '
-        '"bullets": ["..."], "fact": "...", "image_query": "2-4 english words"}]} '
-        "Provide 4-5 substantive bullets per slide (12-22 words each). "
-        f"For {image_hint_slides} slides, set image_query to short English keywords (2-4 words for Wikimedia), "
-        "and leave image_query empty for the rest."
+        '"bullets": ["..."], "fact": "...", "image_query": "..."}]} '
+        f"{photo_rule} Active for {image_hint_slides} slides; empty string for others."
     )
 
     def _call() -> str:
         try:
             cfg = types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.65,
+                temperature=0.55 if directives["verbosity"] == "compact" else 0.7,
             )
             resp = client.models.generate_content(
                 model=MODEL_NAME,
@@ -720,13 +860,15 @@ async def main() -> None:
         l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         l_name = LANG_META[l_code]["name"]
         det = (user_details.get(uid) or "").strip()
-        det_line = f"Детали: {det}" if det else "Детали: не заданы"
+        directives = parse_details_directives(det)
+        style_name = directives["palette"]["label"]
+        det_line = f"Детали: {det} (режим: {directives['verbosity']}, стиль: {style_name})" if det else "Детали: не заданы"
         return (
             f"Настройки: {s} слайдов · {l_name}\n"
             f"{det_line}\n"
             "Порядок: Титул → Вступление → Темы → Интересные факты → Вывод.\n"
             "Команды: /slides 7, /lang uk|ru|en, /details <текст> или /details clear.\n"
-            "Можно писать: «Космос 7 слайдов | добавить вопросы в конце»."
+            "Пример: «Космос 7 слайдов | сжато, тёмный фон, фото туманностей, в конце вопросы»."
         )
 
     @dp.message(CommandStart())
@@ -746,8 +888,7 @@ async def main() -> None:
         parts = (message.text or "").split(maxsplit=1)
         l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         if len(parts) == 2 and parts[1].strip().isdigit():
-            count = clamp_slides(int(parts[1].strip()))
-            user_slide_counts[uid] = count
+            user_slide_counts[uid] = clamp_slides(int(parts[1].strip()))
         has_det = bool((user_details.get(uid) or "").strip())
         await message.answer(
             _status_text(uid),
@@ -783,7 +924,7 @@ async def main() -> None:
                 user_details.pop(uid, None)
                 awaiting_details_users.discard(uid)
             else:
-                user_details[uid] = val[:500]
+                user_details[uid] = val[:600]
                 awaiting_details_users.discard(uid)
         else:
             awaiting_details_users.add(uid)
@@ -833,10 +974,31 @@ async def main() -> None:
                 )
             except TelegramBadRequest:
                 pass
-            await callback.message.answer(
-                f"Язык: {LANG_META[raw_code]['name']}. Теперь отправь тему."
-            )
+            await callback.message.answer(f"Язык: {LANG_META[raw_code]['name']}. Теперь отправь тему.")
         await callback.answer(LANG_META[raw_code]["name"])
+
+    @dp.callback_query(F.data.startswith("preset:"))
+    async def on_preset_callback(callback: CallbackQuery) -> None:
+        uid = callback.from_user.id if callback.from_user else 0
+        key = (callback.data or "").split(":", maxsplit=1)[-1]
+        preset = DETAIL_PRESETS.get(key)
+        if not preset:
+            await callback.answer()
+            return
+        label, desc = preset
+        current = (user_details.get(uid) or "").strip()
+        user_details[uid] = f"{current} | {desc}".strip(" |")[:600] if current else desc
+        count = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=build_controls_keyboard(count, l_code, True)
+                )
+            except TelegramBadRequest:
+                pass
+            await callback.message.answer(f"Добавлен пресет «{label}». Детали: {user_details[uid]}")
+        await callback.answer(label)
 
     @dp.callback_query(F.data.startswith("details:"))
     async def on_details_callback(callback: CallbackQuery) -> None:
@@ -850,7 +1012,10 @@ async def main() -> None:
             msg = "Детали сброшены."
         else:
             awaiting_details_users.add(uid)
-            msg = "Напиши, какие детали добавить (например: «в конце вопросы и список книг»)."
+            msg = (
+                "Напиши детали: объём текста (сжато/подробно), тематику фото, "
+                "фон/стиль (тёмный, неон, деловой, пастель) и что добавить в конце."
+            )
         has_det = bool((user_details.get(uid) or "").strip())
         if callback.message:
             try:
@@ -871,9 +1036,9 @@ async def main() -> None:
         uid = message.from_user.id if message.from_user else 0
         if uid in awaiting_details_users:
             awaiting_details_users.discard(uid)
-            user_details[uid] = raw_text[:500]
+            user_details[uid] = raw_text[:600]
             s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-            l_code = normalize_lang(user_languages.get(uid, DEFAULT_SLIDES))
+            l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
             await message.answer(
                 f"Детали сохранены: {user_details[uid]}\nТеперь отправь тему презентации.",
                 reply_markup=build_controls_keyboard(s, l_code, True),
@@ -881,18 +1046,20 @@ async def main() -> None:
             return
 
         topic, slide_count, lang_code, details = parse_topic_count_lang_details(raw_text, uid)
+        directives = parse_details_directives(details)
         lang_meta = LANG_META[lang_code]
 
         wait_msg = await message.answer(
-            f"Генерирую презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']})..."
+            f"Генерирую презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']}, "
+            f"стиль: {directives['palette']['label']})..."
         )
         try:
             title, subtitle, slides = await generate_deck(
-                client, topic[:500], slide_count, lang_code, details
+                client, topic[:500], slide_count, lang_code, details, directives
             )
-            enriched_slides = await attach_images_to_slides(slides, slide_count)
+            enriched_slides = await attach_images_to_slides(slides, slide_count, directives)
             pptx_bytes = await asyncio.to_thread(
-                build_pptx, title, subtitle, enriched_slides, lang_code, details
+                build_pptx, title, subtitle, enriched_slides, lang_code, details, directives
             )
             safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
             doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}_{lang_code}.pptx")
