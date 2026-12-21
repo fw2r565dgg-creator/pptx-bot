@@ -24,6 +24,7 @@ from google.genai import types
 from PIL import Image
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches, Pt
 
 logging.basicConfig(
@@ -53,6 +54,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступ",
         "facts_heading": "Цікаві факти",
         "conclusion_heading": "Висновок",
+        "thanks_default": "Дякуємо за увагу!",
         "slides_word": "слайдів",
     },
     "ru": {
@@ -66,6 +68,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступление",
         "facts_heading": "Интересные факты",
         "conclusion_heading": "Вывод",
+        "thanks_default": "Спасибо за внимание!",
         "slides_word": "слайдов",
     },
     "en": {
@@ -79,6 +82,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Introduction",
         "facts_heading": "Interesting Facts",
         "conclusion_heading": "Conclusion",
+        "thanks_default": "Thank you for your attention!",
         "slides_word": "slides",
     },
 }
@@ -92,6 +96,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "default_title": "Präsentation",
         "default_subtitle": "Wichtige Ideen, Beispiele und Fakten",
         "default_bullet": "Wichtige Punkte zum Thema.",
+        "thanks_default": "Vielen Dank für Ihre Aufmerksamkeit!",
         "slides_word": "Folien",
     },
     "fr": {
@@ -102,6 +107,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "default_title": "Présentation",
         "default_subtitle": "Idées clés, exemples et faits",
         "default_bullet": "Points clés sur le sujet.",
+        "thanks_default": "Merci pour votre attention !",
         "slides_word": "diapositives",
     },
     "es": {
@@ -112,6 +118,7 @@ CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
         "default_title": "Presentación",
         "default_subtitle": "Ideas clave, ejemplos y datos",
         "default_bullet": "Puntos clave del tema.",
+        "thanks_default": "¡Gracias por su atención!",
         "slides_word": "diapositivas",
     },
 }
@@ -296,6 +303,16 @@ FORBIDDEN_META_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+TRANSLIT_MAP = {
+    "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss",
+    "Ä": "Ae", "Ö": "Oe", "Ü": "Ue",
+    "а": "a", "б": "b", "в": "v", "г": "g", "ґ": "g", "д": "d", "е": "e", "є": "e",
+    "ё": "e", "ж": "zh", "з": "z", "и": "i", "і": "i", "ї": "yi", "й": "y", "к": "k",
+    "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
+    "у": "u", "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ы": "y", "э": "e", "ю": "yu", "я": "ya",
+}
+
 user_slide_counts: dict[int, int] = {}
 user_languages: dict[int, str] = {}
 user_custom_languages: dict[int, str] = {}
@@ -312,6 +329,21 @@ def require_env(name: str) -> str:
 
 def clamp_slides(count: int) -> int:
     return max(MIN_SLIDES, min(MAX_SLIDES, count))
+
+
+def transliterate_filename(title: str) -> str:
+    chars: list[str] = []
+    for ch in (title or "presentation"):
+        if ch in TRANSLIT_MAP:
+            chars.append(TRANSLIT_MAP[ch])
+        else:
+            low = ch.lower()
+            if low in TRANSLIT_MAP:
+                chars.append(TRANSLIT_MAP[low].capitalize())
+            else:
+                chars.append(ch)
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", "".join(chars)).strip("_")
+    return (slug[:48] or "presentation")
 
 
 def _detect_custom_iso(raw_lang: str) -> str:
@@ -406,6 +438,7 @@ def parse_details_directives(details: str) -> dict:
         verbosity = "detailed"
 
     rainbow_bg = any(k in d for k in ("разноцвет", "rainbow", "разные фон", "разный фон"))
+    include_thanks = any(k in d for k in ("спасибо", "внимание", "danke", "thank", "дякую", "увагу"))
 
     palette = dict(STYLE_PRESETS["modern_light"])
     preset_key = "modern_light"
@@ -451,6 +484,7 @@ def parse_details_directives(details: str) -> dict:
         "verbosity": verbosity,
         "preset_key": preset_key,
         "rainbow_bg": rainbow_bg,
+        "include_thanks": include_thanks,
         "palette": palette,
         "photo_theme": photo_theme,
         "no_images": no_images,
@@ -691,7 +725,7 @@ async def attach_images_to_slides(
         ]
 
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/2.3 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
+    headers = {"User-Agent": "pptx-telegram-bot/3.0 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
     enriched: list[dict] = []
     images_added = 0
     limit_images = max(1, min(10, (max_images * 2 + 2) // 3))
@@ -705,13 +739,12 @@ async def attach_images_to_slides(
             copy_item = dict(item)
             role = str(copy_item.get("role") or "content").lower()
             raw_query = str(copy_item.get("image_query") or "").strip()
-            heading_query = str(copy_item.get("heading") or "").strip()
             copy_item["_image_stream"] = None
 
             if role in ("facts", "conclusion"):
                 query = raw_query
             else:
-                base_q = raw_query or (heading_query if images_added < max(2, max_images // 2) else topic_fallback)
+                base_q = raw_query or topic_fallback
                 query = f"{photo_theme} {base_q}".strip() if (photo_theme and base_q) else base_q
 
             if query and images_added < limit_images:
@@ -720,6 +753,10 @@ async def attach_images_to_slides(
                     stream = await fetch_image_for_query(session, raw_query)
                 if stream is None and topic_fallback:
                     stream = await fetch_image_for_query(session, topic_fallback)
+                if stream is None and topic_fallback:
+                    short_word = topic_fallback.split()[0]
+                    if short_word != topic_fallback:
+                        stream = await fetch_image_for_query(session, short_word)
                 if stream is not None:
                     copy_item["_image_stream"] = stream
                     images_added += 1
@@ -857,6 +894,7 @@ def build_pptx(
     palette = directives["palette"]
     verbosity = directives["verbosity"]
     rainbow_bg = bool(directives.get("rainbow_bg"))
+    include_thanks = bool(directives.get("include_thanks"))
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -951,7 +989,8 @@ def build_pptx(
             lp.font.color.rgb = slide_pal["muted_fg"]
             y_cursor += Inches(0.72)
 
-        bullets_height = Inches(3.45 if fact else 4.55) if lead else Inches(4.15 if fact else 5.2)
+        has_bottom_banner = bool(fact) or (role == "conclusion" and include_thanks)
+        bullets_height = Inches(3.45 if has_bottom_banner else 4.55) if lead else Inches(4.15 if has_bottom_banner else 5.2)
         b_box = slide.shapes.add_textbox(Inches(0.7), y_cursor, text_width, bullets_height)
         b_tf = b_box.text_frame
         b_tf.word_wrap = True
@@ -978,6 +1017,21 @@ def build_pptx(
             fp.font.size = Pt(14)
             fp.font.bold = True
             fp.font.color.rgb = slide_pal["text_fg"]
+        elif role == "conclusion" and include_thanks:
+            t_card = slide.shapes.add_shape(1, Inches(0.7), Inches(6.22), Inches(11.93), Inches(0.82))
+            t_card.fill.solid()
+            t_card.fill.fore_color.rgb = slide_pal["fact_bg"]
+            t_card.line.fill.background()
+
+            t_box_end = slide.shapes.add_textbox(Inches(0.9), Inches(6.34), Inches(11.53), Inches(0.6))
+            t_tf_end = t_box_end.text_frame
+            t_tf_end.word_wrap = True
+            tp_end = t_tf_end.paragraphs[0]
+            tp_end.text = lang_meta["thanks_default"]
+            tp_end.alignment = PP_ALIGN.CENTER
+            tp_end.font.size = Pt(20)
+            tp_end.font.bold = True
+            tp_end.font.color.rgb = slide_pal["text_fg"]
 
         if img_stream is not None:
             try:
@@ -1106,7 +1160,7 @@ async def audit_and_polish_deck_loop(
             f"1) ALL text MUST be {lang_meta['prompt_lang']}.\n"
             "2) REMOVE any meta-comments about background color, font size, layout, or 'Details:'.\n"
             f"3) Enforce verbosity='{verbosity}'. Keep strict order: intro -> content -> facts -> conclusion.\n"
-            f"4) Fulfill ending goal naturally: {ending_goal or 'strong summary and polite closing'}.\n"
+            f"4) Fulfill ending goal naturally: {ending_goal or 'strong summary'}.\n"
             "Return ONLY valid JSON.\nDraft:\n"
             f"{payload[:14000]}"
         )
@@ -1427,7 +1481,7 @@ async def main() -> None:
             if not directives.get("no_images") and img_attached == 0:
                 caption += " · фото временно не найдены"
 
-            safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
+            safe_name = transliterate_filename(title)
             doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
             await message.answer_document(doc, caption=caption)
         except Exception as exc:
