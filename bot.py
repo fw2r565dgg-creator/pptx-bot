@@ -649,7 +649,7 @@ async def attach_images_to_slides(
         ]
 
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/2.0 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
+    headers = {"User-Agent": "pptx-telegram-bot/2.1 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
     enriched: list[dict] = []
     images_added = 0
     limit_images = max(1, min(10, (max_images * 2 + 2) // 3))
@@ -770,7 +770,6 @@ def verify_deck_strict(
     lang_meta: dict[str, str],
     directives: dict,
 ) -> list[str]:
-    """Жёсткая проверка перед отправкой: возвращает список нарушений."""
     issues: list[str] = []
     if len(slides) + 1 != expected_count:
         issues.append(f"slide_count:{len(slides) + 1}!={expected_count}")
@@ -799,6 +798,18 @@ def verify_deck_strict(
     return issues
 
 
+def verify_pptx_bytes(pptx_bytes: bytes, expected_count: int) -> list[str]:
+    if not pptx_bytes or len(pptx_bytes) < 2000:
+        return ["pptx_too_small"]
+    try:
+        prs = Presentation(io.BytesIO(pptx_bytes))
+    except Exception as exc:
+        return [f"pptx_corrupt:{exc}"]
+    if len(prs.slides) != expected_count:
+        return [f"pptx_slide_count:{len(prs.slides)}!={expected_count}"]
+    return []
+
+
 def build_pptx(
     title: str,
     subtitle: str,
@@ -817,7 +828,6 @@ def build_pptx(
     safe_title = _clean_text_line(title) or lang_meta["default_title"]
     safe_subtitle = _clean_text_line(subtitle) or lang_meta["default_subtitle"]
 
-    # Титульный слайд с фоном выбранного стиля
     slide = prs.slides.add_slide(blank)
     bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
     bg.fill.solid()
@@ -863,7 +873,6 @@ def build_pptx(
         bullets = item.get("bullets") if isinstance(item.get("bullets"), list) else []
 
         slide = prs.slides.add_slide(blank)
-        # Фон на КАЖДОМ слайде
         s_bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
         s_bg.fill.solid()
         s_bg.fill.fore_color.rgb = palette["slide_bg"]
@@ -874,7 +883,6 @@ def build_pptx(
         top_bar.fill.fore_color.rgb = palette["accent"]
         top_bar.line.fill.background()
 
-        # Заголовок расширен — счётчик слайдов справа вверху удалён
         t_box = slide.shapes.add_textbox(Inches(0.98), Inches(0.35), Inches(11.65), Inches(0.9))
         t_tf = t_box.text_frame
         t_tf.word_wrap = True
@@ -1007,9 +1015,9 @@ async def refine_request_loop(
     if not details:
         return spec
 
-    for round_idx in range(1, 3):
+    for round_idx in range(1, 4):
         prompt = (
-            f"Audit and refine user presentation request (pass {round_idx}/2). "
+            f"Audit and refine user presentation request (pass {round_idx}/3). "
             "Separate visual/formatting instructions from actual slide content. "
             "Return ONLY valid JSON: "
             '{"clean_topic": "...", "ending_goal": "...", "photo_hint": "...", "approved": true}\n'
@@ -1027,7 +1035,7 @@ async def refine_request_loop(
                     spec["ending_goal"] = str(data.get("ending_goal") or "").strip()[:200]
                     if data.get("photo_hint") and not spec["photo_theme"]:
                         spec["photo_theme"] = str(data.get("photo_hint")).strip()[:80]
-                    if data.get("approved"):
+                    if data.get("approved") and round_idx >= 2:
                         break
         except Exception as exc:
             logger.warning("Request audit pass %d skipped: %s", round_idx, exc)
@@ -1043,13 +1051,13 @@ async def audit_and_polish_deck_loop(
     ending_goal = spec.get("ending_goal") or ""
     verbosity = spec.get("verbosity") or "normal"
 
-    for pass_idx in range(1, 3):
+    for pass_idx in range(1, 4):
         payload = json.dumps(
             {"title": cur_title, "subtitle": cur_subtitle, "slides": cur_slides},
             ensure_ascii=False,
         )
         prompt = (
-            f"Strict presentation QA & polish pass {pass_idx}/2.\n"
+            f"Strict presentation QA & polish pass {pass_idx}/3.\n"
             f"1) ALL text MUST be {lang_meta['prompt_lang']}.\n"
             "2) REMOVE any meta-comments about background color, font size, layout, or 'Details:'.\n"
             f"3) Enforce verbosity='{verbosity}'. Keep strict order: intro -> content -> facts -> conclusion.\n"
@@ -1127,8 +1135,10 @@ async def start_http_server() -> web.AppRunner:
 
     app = web.Application()
     for path in ("/", "/health"):
-        app.router.add_get(path, health)
-        app.router.add_head(path, health)
+        try:
+            app.router.add_get(path, health)
+        except RuntimeError:
+            pass
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -1322,27 +1332,44 @@ async def main() -> None:
         directives = parse_details_directives(details)
 
         wait_msg = await message.answer(
-            f"Проверяю запрос, собираю и жёстко сверяю презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']})..."
+            f"Проверяю запрос, собираю и прогоняю через жёсткие проверки ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']})..."
         )
         try:
             title, subtitle, slides = await generate_deck(client, topic[:500], slide_count, lang_meta, details, directives)
             enriched_slides = await attach_images_to_slides(slides, slide_count, directives, topic)
+            pptx_bytes = b""
+            issues: list[str] = []
 
-            for attempt in range(2):
+            for attempt in range(3):
                 issues = verify_deck_strict(title, enriched_slides, slide_count, lang_meta, directives)
                 if not issues:
-                    break
-                logger.warning("Gate failed (attempt %d): %s", attempt + 1, issues)
+                    pptx_bytes = await asyncio.to_thread(
+                        build_pptx, title, subtitle, enriched_slides, lang_meta, directives
+                    )
+                    pptx_issues = verify_pptx_bytes(pptx_bytes, slide_count)
+                    if not pptx_issues:
+                        break
+                    issues = pptx_issues
+
+                logger.warning("Strict gate failed (attempt %d/3): %s", attempt + 1, issues)
                 if "missing_images" in issues and not directives.get("no_images"):
                     for s in enriched_slides:
                         if s.get("role") != "conclusion" and not s.get("image_query"):
                             s["image_query"] = _sanitize_query(f"{topic} {s.get('heading', '')}")
                     enriched_slides = await attach_images_to_slides(enriched_slides, slide_count, directives, topic)
                 else:
-                    title, subtitle, slides = await generate_deck(client, topic[:500], slide_count, lang_meta, details, directives)
+                    title, subtitle, slides = await generate_deck(
+                        client, topic[:500], slide_count, lang_meta, details, directives
+                    )
                     enriched_slides = await attach_images_to_slides(slides, slide_count, directives, topic)
 
-            pptx_bytes = await asyncio.to_thread(build_pptx, title, subtitle, enriched_slides, lang_meta, directives)
+            if issues or not pptx_bytes:
+                await message.answer(
+                    "Не удалось пройти все проверки качества после 3 попыток, поэтому сырой файл не отправлен. "
+                    f"Причины: {', '.join(issues) or 'unknown'}"
+                )
+                return
+
             safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
             doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
             await message.answer_document(doc, caption=f"{title} ({len(enriched_slides) + 1} {lang_meta['slides_word']})")
