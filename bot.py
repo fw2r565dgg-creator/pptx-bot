@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -10,7 +11,9 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote
+from xml.etree import ElementTree as ET
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
@@ -25,11 +28,12 @@ from aiogram.types import (
 from aiohttp import ClientSession, ClientTimeout, web
 from google import genai
 from google.genai import types
-from PIL import Image, ImageStat
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 logging.basicConfig(
@@ -56,8 +60,10 @@ CLAUDE_API_KEY = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
 CLAUDE_MODEL = (os.getenv("CLAUDE_MODEL") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
+FALLBACK_DIR = Path(os.getenv("FALLBACK_IMAGES_DIR") or "assets/fallback_images")
 
 MIN_PHOTO_SCORE = 7
+SOURCE_COOLDOWN_SECONDS = float(os.getenv("SOURCE_COOLDOWN_SECONDS") or "300")
 DECK_BUDGET_BASE_SECONDS = float(os.getenv("DECK_BUDGET_BASE_SECONDS") or "180")
 DECK_BUDGET_MAX_SECONDS = float(os.getenv("DECK_BUDGET_MAX_SECONDS") or "900")
 PHOTO_CONCURRENCY = 2
@@ -78,11 +84,19 @@ CHECK_CODES: dict[str, str] = {
     "title_language_mismatch": "заголовок не совпадает с выбранным языком",
     "missing_review_questions": "нет контрольных вопросов (требовалось в деталях)",
     "missing_quiz_slide": "не сформирован отдельный слайд контрольных вопросов",
-    "no_verified_images": "не найдено проверенных фото (проверь PEXELS_API_KEY / PIXABAY_API_KEY или ENABLE_AI_IMAGES=1)",
+    "no_verified_images": "не найдено проверенных изображений",
     "duplicate_images_detected": "обнаружены дубликаты изображений между слайдами",
     "pptx_too_small": "файл презентации слишком мал или повреждён",
     "pptx_empty_text": "в готовом .pptx почти нет читаемого текста",
     "pptx_missing_pictures": "в готовом .pptx отсутствуют встроенные изображения",
+}
+
+SOURCE_CODES: dict[str, str] = {
+    "src_ok": "источник вернул валидные кадры",
+    "src_cooldown": "источник временно на паузе после ошибок/лимита",
+    "src_empty": "источник не нашёл подходящих кадров",
+    "src_fallback_dir": "использован локальный резерв картинок",
+    "src_procedural": "сгенерирована бесплатная тематическая иллюстрация",
 }
 
 LANG_META: dict[str, dict[str, str]] = {
@@ -219,6 +233,9 @@ settings_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 active_builds: set[int] = set()
 build_state_lock = asyncio.Lock()
 
+_source_blocked_until: dict[str, float] = {}
+_source_lock = asyncio.Lock()
+
 
 @dataclass
 class Deadline:
@@ -311,14 +328,22 @@ class GeminiGate:
             return None
 
 
+async def is_source_available(source_name: str) -> bool:
+    async with _source_lock:
+        return time.monotonic() >= _source_blocked_until.get(source_name, 0.0)
+
+
+async def mark_source_cooldown(source_name: str, seconds: float = SOURCE_COOLDOWN_SECONDS) -> None:
+    async with _source_lock:
+        _source_blocked_until[source_name] = time.monotonic() + seconds
+
+
 def clamp_slides(count: int) -> int:
     return max(MIN_SLIDES, min(MAX_SLIDES, int(count)))
 
 
 def expected_body_slides_count(slide_count: int) -> int:
-    """Количество слайдов после титульного (всего слайдов = 1 + body)."""
-    clamped = clamp_slides(slide_count)
-    return max(1, clamped - 1)
+    return max(1, clamp_slides(slide_count) - 1)
 
 
 def calc_deck_budget(slide_count: int, details: str) -> float:
@@ -558,11 +583,11 @@ def _prepare_image_bytes(raw_bytes: bytes) -> tuple[bytes, str] | None:
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             w, h = img.size
-            if w < 480 or h < 280 or max(w / h, h / w) > 2.3:
+            if w < 360 or h < 220 or max(w / h, h / w) > 2.6:
                 return None
             rgb = img.convert("RGB")
             stat = ImageStat.Stat(rgb.resize((160, 100)))
-            if sum(stat.stddev) / 3.0 < 18.0:
+            if sum(stat.stddev) / 3.0 < 14.0:
                 return None
             rgb.thumbnail((1280, 720))
             digest = _dhash_rgb(rgb)
@@ -573,11 +598,96 @@ def _prepare_image_bytes(raw_bytes: bytes) -> tuple[bytes, str] | None:
         return None
 
 
+def _generate_procedural_illustration(
+    topic: str, heading: str, slide_idx: int, palette: dict, seen_hashes: set[str]
+) -> tuple[bytes, str]:
+    """Бесплатная тематическая иллюстрация-карточка без внешних ключей."""
+    w, h = 1280, 720
+    bg_rgb = tuple(palette["slide_bg"])
+    acc_rgb = tuple(palette["accent"])
+    txt_rgb = tuple(palette["text_fg"])
+    card_rgb = tuple(palette["fact_bg"])
+
+    img = Image.new("RGB", (w, h), bg_rgb)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    rng = random.Random(f"{topic}:{heading}:{slide_idx}")
+    for i in range(7):
+        cx = rng.randint(120, w - 120)
+        cy = rng.randint(120, h - 120)
+        rad = rng.randint(90, 260)
+        alpha = rng.randint(24, 52)
+        color = acc_rgb if i % 2 == 0 else card_rgb
+        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(*color, alpha))
+
+    # Декоративная сетка и геометрия по теме
+    step = 80
+    grid_col = (*txt_rgb, 14)
+    for x in range(0, w, step):
+        draw.line((x, 0, x, h), fill=grid_col, width=1)
+    for y in range(0, h, step):
+        draw.line((0, y, w, y), fill=grid_col, width=1)
+
+    for k in range(5):
+        angle = (slide_idx * 0.7) + k * (2 * math.pi / 5)
+        x2 = int(w * 0.5 + math.cos(angle) * 280)
+        y2 = int(h * 0.5 + math.sin(angle) * 180)
+        draw.line((w // 2, h // 2, x2, y2), fill=(*acc_rgb, 110), width=4)
+        draw.ellipse((x2 - 22, y2 - 22, x2 + 22, y2 + 22), fill=(*acc_rgb, 180))
+
+    draw.rounded_rectangle((110, 170, w - 110, h - 170), radius=36, fill=(*card_rgb, 200), outline=(*acc_rgb, 190), width=4)
+
+    font_big = ImageFont.load_default()
+    label = (heading or topic or "SLIDE")[:54]
+    sub = (topic or "")[:68]
+    draw.text((160, 260), f"0{slide_idx}" if slide_idx < 10 else str(slide_idx), fill=acc_rgb, font=font_big)
+    draw.text((160, 320), label, fill=txt_rgb, font=font_big)
+    if sub:
+        draw.text((160, 370), sub, fill=txt_rgb, font=font_big)
+
+    img = img.filter(ImageFilter.SMOOTH)
+    digest = _dhash_rgb(img)
+    attempt = 0
+    while digest in seen_hashes and attempt < 8:
+        attempt += 1
+        draw.ellipse((80 + attempt * 35, 80, 110 + attempt * 35, 110), fill=(*acc_rgb, 210))
+        digest = _dhash_rgb(img)
+
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    return out.getvalue(), digest
+
+
+def load_local_fallback_images(seen_hashes: set[str], limit: int = 6) -> list[tuple[bytes, str]]:
+    if not FALLBACK_DIR.exists() or not FALLBACK_DIR.is_dir():
+        return []
+    results: list[tuple[bytes, str]] = []
+    for path in sorted(FALLBACK_DIR.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            continue
+        try:
+            prepared = _prepare_image_bytes(path.read_bytes())
+        except Exception:
+            continue
+        if not prepared:
+            continue
+        data, digest = prepared
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        results.append((data, digest))
+        if len(results) >= limit:
+            break
+    return results
+
+
 async def _download_and_prepare(session: ClientSession, img_url: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
     if _is_bad_image_url(img_url):
         return None
     try:
         async with session.get(img_url) as resp:
+            if resp.status in (401, 403, 429):
+                return None
             if resp.status != 200:
                 return None
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -598,10 +708,13 @@ async def _download_and_prepare(session: ClientSession, img_url: str, seen_hashe
 
 
 async def _fetch_pexels_image(session: ClientSession, query: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
-    if not PEXELS_API_KEY:
+    if not PEXELS_API_KEY or not await is_source_available("pexels"):
         return None
     url = f"https://api.pexels.com/v1/search?query={quote(query)}&per_page=5&orientation=landscape"
     async with session.get(url, headers={"Authorization": PEXELS_API_KEY}) as resp:
+        if resp.status in (401, 403, 429):
+            await mark_source_cooldown("pexels")
+            return None
         if resp.status != 200:
             return None
         data = await resp.json(content_type=None)
@@ -615,10 +728,13 @@ async def _fetch_pexels_image(session: ClientSession, query: str, seen_hashes: s
 
 
 async def _fetch_pixabay_image(session: ClientSession, query: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
-    if not PIXABAY_API_KEY:
+    if not PIXABAY_API_KEY or not await is_source_available("pixabay"):
         return None
     url = f"https://pixabay.com/api/?key={quote(PIXABAY_API_KEY)}&q={quote(query)}&image_type=photo&orientation=horizontal&per_page=6&safesearch=true"
     async with session.get(url) as resp:
+        if resp.status in (401, 403, 429):
+            await mark_source_cooldown("pixabay")
+            return None
         if resp.status != 200:
             return None
         data = await resp.json(content_type=None)
@@ -632,11 +748,16 @@ async def _fetch_pixabay_image(session: ClientSession, query: str, seen_hashes: 
 
 
 async def _fetch_commons_image(session: ClientSession, query: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
+    if not await is_source_available("commons"):
+        return None
     url = (
         "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6"
         f"&gsrlimit=8&prop=imageinfo&iiprop=url|mime&format=json&origin=*&gsrsearch={quote(query)}"
     )
     async with session.get(url) as resp:
+        if resp.status in (403, 429):
+            await mark_source_cooldown("commons")
+            return None
         if resp.status != 200:
             return None
         data = await resp.json(content_type=None)
@@ -653,8 +774,13 @@ async def _fetch_commons_image(session: ClientSession, query: str, seen_hashes: 
 
 
 async def _fetch_openverse_image(session: ClientSession, query: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
+    if not await is_source_available("openverse"):
+        return None
     url = f"https://api.openverse.org/v1/images/?q={quote(query)}&page_size=6"
     async with session.get(url) as resp:
+        if resp.status in (403, 429):
+            await mark_source_cooldown("openverse")
+            return None
         if resp.status != 200:
             return None
         data = await resp.json(content_type=None)
@@ -668,8 +794,13 @@ async def _fetch_openverse_image(session: ClientSession, query: str, seen_hashes
 
 
 async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str, seen_hashes: set[str]) -> tuple[bytes, str] | None:
+    if not await is_source_available("wikipedia"):
+        return None
     search_url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=3&format=json&origin=*&srsearch={quote(query)}"
     async with session.get(search_url) as resp:
+        if resp.status in (403, 429):
+            await mark_source_cooldown("wikipedia")
+            return None
         if resp.status != 200:
             return None
         data = await resp.json(content_type=None)
@@ -781,8 +912,9 @@ async def propose_photo_queries(gate: GeminiGate, session: ClientSession, topic:
             pass
     if base_q and base_q not in variants:
         variants.insert(0, base_q)
-    if not variants:
-        variants.append("wildlife nature landscape")
+    for extra in (_sanitize_query(topic), "wildlife nature photography"):
+        if extra and extra not in variants:
+            variants.append(extra)
     return variants[:4]
 
 
@@ -808,12 +940,13 @@ async def attach_images_council(
         return [dict(s, _image_bytes=None, _image_hash="") for s in slides_data[:MAX_SLIDES]]
 
     mood = (directives.get("photo_theme") or "").strip()
+    palette = directives["palette"]
     max_photos = max(2, min(12, (max_slides * 2 + 2) // 3))
     sem = asyncio.Semaphore(PHOTO_CONCURRENCY)
     hash_lock = asyncio.Lock()
     seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/15.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/16.0"}
     enriched = [dict(s, _image_bytes=None, _image_hash="") for s in slides_data[:MAX_SLIDES]]
 
     reused_indices: set[int] = set()
@@ -835,11 +968,15 @@ async def attach_images_council(
         if i not in reused_indices and str(item.get("role") or "content").lower() not in ("facts", "quiz")
     ][: max(0, max_photos - len(reused_indices))]
 
-    fetchers = (_fetch_pexels_image, _fetch_pixabay_image, _fetch_commons_image, _fetch_openverse_image, _fetch_wikipedia_fallback_image)
+    fetchers = (
+        ("pexels", _fetch_pexels_image),
+        ("pixabay", _fetch_pixabay_image),
+        ("commons", _fetch_commons_image),
+        ("openverse", _fetch_openverse_image),
+        ("wikipedia", _fetch_wikipedia_fallback_image),
+    )
 
     async def process_slide(session: ClientSession, idx: int) -> None:
-        if not deadline.has_time(12.0):
-            return
         item = enriched[idx]
         heading = str(item.get("heading") or "")
         base_q = _sanitize_query(str(item.get("image_query") or ""))
@@ -849,32 +986,36 @@ async def attach_images_council(
             best_candidate: tuple[bytes, str] | None = None
             best_score = -1
 
-            for round_idx in range(MAX_PHOTO_ROUNDS):
-                if round_idx >= len(queries) or not deadline.has_time(10.0):
-                    break
-                q = queries[round_idx]
-                async with hash_lock:
-                    snapshot_hashes = set(seen_hashes)
-
-                for fetcher in fetchers:
-                    try:
-                        candidate = await asyncio.wait_for(fetcher(session, q, snapshot_hashes), timeout=8.0)
-                    except Exception:
-                        candidate = None
-                    if candidate is None:
-                        continue
-                    data, digest = candidate
-                    try:
-                        score, _ = await asyncio.wait_for(_verify_image_with_ai(gate, data, topic, heading), timeout=12.0)
-                    except Exception:
-                        score = 6
-                    if score > best_score:
-                        best_score = score
-                        best_candidate = (data, digest)
-                    if score >= MIN_PHOTO_SCORE:
+            if deadline.has_time(12.0):
+                for round_idx in range(MAX_PHOTO_ROUNDS):
+                    if round_idx >= len(queries) or not deadline.has_time(10.0):
                         break
-                if best_score >= MIN_PHOTO_SCORE:
-                    break
+                    q = queries[round_idx]
+                    async with hash_lock:
+                        snapshot_hashes = set(seen_hashes)
+
+                    for src_name, fetcher in fetchers:
+                        if not await is_source_available(src_name):
+                            continue
+                        try:
+                            candidate = await asyncio.wait_for(fetcher(session, q, snapshot_hashes), timeout=7.0)
+                        except Exception:
+                            candidate = None
+                        if candidate is None:
+                            continue
+                        data, digest = candidate
+                        try:
+                            score, _ = await asyncio.wait_for(_verify_image_with_ai(gate, data, topic, heading), timeout=10.0)
+                        except Exception:
+                            score = 6
+                        if score > best_score:
+                            best_score = score
+                            best_candidate = (data, digest)
+                        if score >= MIN_PHOTO_SCORE:
+                            logger.info("Photo selected (%s): %s", src_name, SOURCE_CODES["src_ok"])
+                            break
+                    if best_score >= MIN_PHOTO_SCORE:
+                        break
 
             if (best_candidate is None or best_score < MIN_PHOTO_SCORE) and ENABLE_AI_IMAGES and deadline.has_time(12.0):
                 async with hash_lock:
@@ -883,26 +1024,58 @@ async def attach_images_council(
                 if ai_candidate is not None:
                     data, digest = ai_candidate
                     try:
-                        score, _ = await asyncio.wait_for(_verify_image_with_ai(gate, data, topic, heading), timeout=12.0)
+                        score, _ = await asyncio.wait_for(_verify_image_with_ai(gate, data, topic, heading), timeout=10.0)
                     except Exception:
                         score = 7
                     if score >= best_score:
                         best_score = score
                         best_candidate = (data, digest)
 
-        if best_candidate is not None and best_score >= 6:
+        if best_candidate is not None and best_score >= 5:
             data, digest = best_candidate
             async with hash_lock:
                 if digest not in seen_hashes:
                     seen_hashes.add(digest)
                     item["_image_bytes"] = data
                     item["_image_hash"] = digest
+                    return
+
+        # Бесплатный локальный резерв
+        async with hash_lock:
+            local_pool = load_local_fallback_images(seen_hashes, limit=1)
+            if local_pool:
+                data, digest = local_pool[0]
+                item["_image_bytes"] = data
+                item["_image_hash"] = digest
+                logger.info("Fallback image: %s", SOURCE_CODES["src_fallback_dir"])
+                return
+            # Бесплатная процедурная иллюстрация, чтобы не ронять сборку в пустоту
+            data, digest = _generate_procedural_illustration(topic, heading, idx + 1, palette, seen_hashes)
+            seen_hashes.add(digest)
+            item["_image_bytes"] = data
+            item["_image_hash"] = digest
+            logger.info("Fallback image: %s", SOURCE_CODES["src_procedural"])
 
     if candidates_idx:
         async with ClientSession(timeout=timeout, headers=headers) as session:
             await asyncio.gather(*(process_slide(session, i) for i in candidates_idx))
 
     return enriched
+
+
+def _set_shape_opacity(shape, opacity_percent: int) -> None:
+    """Задаёт прозрачность заливки фигуры в XML python-pptx (0..100)."""
+    clamped = max(0, min(100, int(opacity_percent)))
+    fill = shape.fill._fill
+    solid = fill.find(qn("a:solidFill"))
+    if solid is None:
+        return
+    for child in list(solid):
+        alpha = child.find(qn("a:alpha"))
+        if alpha is not None:
+            child.remove(alpha)
+        el = ET.SubElement(child, qn("a:alpha"))
+        el.set("val", str(clamped * 1000))
 
 
 def _clean_text_line(text: str) -> str:
@@ -1173,10 +1346,10 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_meta: di
                 bg_pic = slide.shapes.add_picture(io.BytesIO(img_bytes), Inches(0), Inches(0), width=Inches(13.333), height=Inches(7.5))
                 slide.shapes._spTree.remove(bg_pic._element)
                 slide.shapes._spTree.insert(2, bg_pic._element)
-                # Полупрозрачная подложка-карточка под текст, чтобы рисунок оставался видимым
                 card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.55), Inches(0.25), Inches(12.23), Inches(7.0))
                 card.fill.solid()
                 card.fill.fore_color.rgb = slide_pal["slide_bg"]
+                _set_shape_opacity(card, 84)
                 card.line.color.rgb = slide_pal["accent"]
             except Exception as exc:
                 logger.warning("background picture failed on slide %d: %s", idx, exc)
@@ -1600,7 +1773,7 @@ async def main() -> None:
             img_attached = sum(1 for s in enriched if s.get("_image_bytes"))
             caption = f"{title} ({len(enriched) + 1} {lang_meta['slides_word']})"
             if img_attached > 0:
-                caption += f" · фото: {img_attached}"
+                caption += f" · фото/иллюстраций: {img_attached}"
             doc = BufferedInputFile(pptx_bytes, filename=f"{transliterate_filename(title)}.pptx")
             await message.answer_document(doc, caption=caption)
         finally:
