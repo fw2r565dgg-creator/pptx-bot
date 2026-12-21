@@ -48,7 +48,7 @@ MAX_SLIDES = 25
 LANG_META: dict[str, dict[str, str]] = {
     "uk": {
         "flag": "🇺🇦",
-        "name": "Українська",
+        "name": "Укр",
         "prompt_lang": "українською мовою",
         "default_title": "Презентація",
         "default_subtitle": "Ключові ідеї, приклади та факти",
@@ -57,12 +57,11 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступ",
         "facts_heading": "Цікаві факти",
         "conclusion_heading": "Висновок",
-        "details_label": "Деталі",
         "slides_word": "слайдів",
     },
     "ru": {
         "flag": "🇷🇺",
-        "name": "Русский",
+        "name": "Рус",
         "prompt_lang": "на русском языке",
         "default_title": "Презентация",
         "default_subtitle": "Ключевые идеи, примеры и факты",
@@ -71,12 +70,11 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступление",
         "facts_heading": "Интересные факты",
         "conclusion_heading": "Вывод",
-        "details_label": "Детали",
         "slides_word": "слайдов",
     },
     "en": {
         "flag": "🇬🇧",
-        "name": "English",
+        "name": "EN",
         "prompt_lang": "in English",
         "default_title": "Presentation",
         "default_subtitle": "Key ideas, examples, and facts",
@@ -85,8 +83,40 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Introduction",
         "facts_heading": "Interesting Facts",
         "conclusion_heading": "Conclusion",
-        "details_label": "Details",
         "slides_word": "slides",
+    },
+}
+
+CUSTOM_LANG_LABELS: dict[str, dict[str, str]] = {
+    "de": {
+        "intro_heading": "Einleitung",
+        "facts_heading": "Interessante Fakten",
+        "conclusion_heading": "Fazit",
+        "fact_label": "Schon gewusst",
+        "default_title": "Präsentation",
+        "default_subtitle": "Wichtige Ideen, Beispiele und Fakten",
+        "default_bullet": "Wichtige Punkte zum Thema.",
+        "slides_word": "Folien",
+    },
+    "fr": {
+        "intro_heading": "Introduction",
+        "facts_heading": "Faits marquants",
+        "conclusion_heading": "Conclusion",
+        "fact_label": "Le saviez-vous",
+        "default_title": "Présentation",
+        "default_subtitle": "Idées clés, exemples et faits",
+        "default_bullet": "Points clés sur le sujet.",
+        "slides_word": "diapositives",
+    },
+    "es": {
+        "intro_heading": "Introducción",
+        "facts_heading": "Datos curiosos",
+        "conclusion_heading": "Conclusión",
+        "fact_label": "Dato curioso",
+        "default_title": "Presentación",
+        "default_subtitle": "Ideas clave, ejemplos y datos",
+        "default_bullet": "Puntos clave del tema.",
+        "slides_word": "diapositivas",
     },
 }
 
@@ -148,11 +178,17 @@ STYLE_PRESETS: dict[str, dict] = {
     },
 }
 
+BAD_IMAGE_WORDS = (
+    "logo", "logistics", "banner", "flag", "coat_of_arms", "seal", "icon",
+    "map", "diagram", "chart", "poster", "election", "protest", "rally",
+    "campaign", "wordmark", "button", "stamp", "screenshot",
+)
+
 user_slide_counts: dict[int, int] = {}
 user_languages: dict[int, str] = {}
 user_custom_languages: dict[int, str] = {}
 user_details: dict[int, str] = {}
-awaiting_input: dict[int, str] = {}  # "slides" | "lang" | "details"
+awaiting_input: dict[int, str] = {}
 
 
 def require_env(name: str) -> str:
@@ -166,15 +202,31 @@ def clamp_slides(count: int) -> int:
     return max(MIN_SLIDES, min(MAX_SLIDES, count))
 
 
+def _detect_custom_iso(raw_lang: str) -> str:
+    low = raw_lang.lower()
+    if any(k in low for k in ("немец", "німец", "deutsch", "german", "de")):
+        return "de"
+    if any(k in low for k in ("франц", "french", "français", "fr")):
+        return "fr"
+    if any(k in low for k in ("испан", "spanish", "español", "es")):
+        return "es"
+    return ""
+
+
 def get_lang_config(user_id: int) -> tuple[str, str, dict[str, str]]:
     custom = (user_custom_languages.get(user_id) or "").strip()
     if custom:
-        prompt_lang = f"in {custom} (strictly in {custom})"
-        base = dict(LANG_META["en"])
-        base["flag"] = "🌐"
-        base["name"] = custom
-        base["prompt_lang"] = prompt_lang
-        return f"custom:{custom}", custom, base
+        meta = dict(LANG_META["en"])
+        iso = _detect_custom_iso(custom)
+        if iso in CUSTOM_LANG_LABELS:
+            meta.update(CUSTOM_LANG_LABELS[iso])
+        meta["flag"] = "🌐"
+        meta["name"] = custom
+        meta["prompt_lang"] = (
+            f"strictly in {custom}. Every single heading, subtitle, bullet, fact, and conclusion "
+            f"MUST be written in {custom} — zero English or Russian filler words."
+        )
+        return f"custom:{custom}", custom, meta
 
     code = (user_languages.get(user_id) or DEFAULT_LANG).strip().lower()
     if code not in LANG_META:
@@ -192,14 +244,14 @@ def build_controls_keyboard(user_id: int) -> InlineKeyboardMarkup:
     slide_options = [4, 6, 8, 10]
     slide_row = [
         InlineKeyboardButton(
-            text=f"✓ {n}" if (not custom_lang and n == selected_slides) else f"{n}",
+            text=f"✓ {n}" if n == selected_slides else f"{n}",
             callback_data=f"slides:{n}",
         )
         for n in slide_options
     ]
     slide_row.append(
         InlineKeyboardButton(
-            text=f"✓ Другое ({selected_slides})" if selected_slides not in slide_options else "Другое",
+            text=f"✓ {selected_slides}" if selected_slides not in slide_options else "Другое",
             callback_data="slides:custom",
         )
     )
@@ -215,14 +267,14 @@ def build_controls_keyboard(user_id: int) -> InlineKeyboardMarkup:
     ]
     lang_row.append(
         InlineKeyboardButton(
-            text=f"✓ 🌐 {custom_lang[:14]}" if custom_lang else "🌐 Другое",
+            text=f"✓ 🌐 {custom_lang[:10]}" if custom_lang else "🌐 Другое",
             callback_data="lang:custom",
         )
     )
 
     details_row = [
         InlineKeyboardButton(
-            text="✓ Детали (изменить)" if has_details else "Детали",
+            text="✓ Детали" if has_details else "Детали",
             callback_data="details:set",
         ),
         InlineKeyboardButton(text="Сбросить детали", callback_data="details:clear"),
@@ -285,10 +337,10 @@ def parse_details_directives(details: str) -> dict:
     }
 
 
-def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, int, str, dict[str, str], str]:
+def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, int, dict[str, str], str]:
     text = raw_text.strip()
     default_count = clamp_slides(user_slide_counts.get(user_id, DEFAULT_SLIDES))
-    _, default_lang_label, default_meta = get_lang_config(user_id)
+    _, _, default_meta = get_lang_config(user_id)
     saved_details = (user_details.get(user_id) or "").strip()
 
     inline_details = ""
@@ -320,10 +372,7 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
             cleaned = re.sub(pat, " ", cleaned, count=1, flags=re.IGNORECASE)
             break
 
-    lang_code = "custom"
-    lang_label = default_lang_label
     lang_meta = dict(default_meta)
-
     lang_patterns = [
         (r"\b(?:українськ(?:а|ою|ий|ому)?|укр|uk|ua)\b", "uk"),
         (r"\b(?:русск(?:ий|ая|ом|ому)?|русс|rus|ru)\b", "ru"),
@@ -332,9 +381,7 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
     matched_preset = False
     for pat, code in lang_patterns:
         if re.search(pat, cleaned, flags=re.IGNORECASE):
-            lang_code = code
             lang_meta = dict(LANG_META[code])
-            lang_label = lang_meta["name"]
             cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
             matched_preset = True
             break
@@ -347,11 +394,16 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
         )
         if m_custom_lang:
             raw_lang = m_custom_lang.group(1).strip()
-            lang_label = raw_lang
             lang_meta = dict(LANG_META["en"])
+            iso = _detect_custom_iso(raw_lang)
+            if iso in CUSTOM_LANG_LABELS:
+                lang_meta.update(CUSTOM_LANG_LABELS[iso])
             lang_meta["flag"] = "🌐"
             lang_meta["name"] = raw_lang
-            lang_meta["prompt_lang"] = f"in {raw_lang} (strictly in {raw_lang})"
+            lang_meta["prompt_lang"] = (
+                f"strictly in {raw_lang}. Every single heading, subtitle, bullet, fact, and conclusion "
+                f"MUST be written in {raw_lang} — zero English or Russian filler words."
+            )
             cleaned = re.sub(re.escape(m_custom_lang.group(0)), " ", cleaned, flags=re.IGNORECASE)
 
     cleaned = re.sub(r"\s*[-–—:,()\[\]]+\s*", " ", cleaned)
@@ -362,20 +414,28 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
 
     parts_details = [p.strip() for p in (saved_details, inline_details.strip()) if p.strip()]
     details = " | ".join(parts_details)[:700]
-    return topic, slide_count, lang_code, lang_meta, details
+    return topic, slide_count, lang_meta, details
 
 
 def _sanitize_query(query: str) -> str:
     q = re.sub(r"[^\w\s-]", " ", query or "", flags=re.UNICODE)
     q = re.sub(r"\s+", " ", q).strip()
-    return " ".join(q.split()[:5])
+    return " ".join(q.split()[:4])
+
+
+def _is_bad_image_url(url: str) -> bool:
+    low = url.lower()
+    return any(w in low for w in BAD_IMAGE_WORDS)
 
 
 def _prepare_image_bytes(raw_bytes: bytes) -> io.BytesIO | None:
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             w, h = img.size
-            if w < 180 or h < 120:
+            if w < 300 or h < 200:
+                return None
+            ratio = max(w / h, h / w)
+            if ratio > 2.4:
                 return None
             img = img.convert("RGB")
             img.thumbnail((1280, 720))
@@ -389,6 +449,8 @@ def _prepare_image_bytes(raw_bytes: bytes) -> io.BytesIO | None:
 
 
 async def _download_and_prepare(session: ClientSession, img_url: str) -> io.BytesIO | None:
+    if _is_bad_image_url(img_url):
+        return None
     try:
         async with session.get(img_url) as img_resp:
             if img_resp.status != 200:
@@ -400,15 +462,14 @@ async def _download_and_prepare(session: ClientSession, img_url: str) -> io.Byte
             if not raw or len(raw) > 10_000_000:
                 return None
             return await asyncio.to_thread(_prepare_image_bytes, raw)
-    except Exception as exc:
-        logger.warning("Image download failed (%s): %s", img_url[:90], exc)
+    except Exception:
         return None
 
 
 async def _fetch_commons_image(session: ClientSession, query: str) -> io.BytesIO | None:
     url = (
         "https://commons.wikimedia.org/w/api.php"
-        "?action=query&generator=search&gsrnamespace=6&gsrlimit=6"
+        "?action=query&generator=search&gsrnamespace=6&gsrlimit=8"
         "&prop=imageinfo&iiprop=url|mime&format=json&origin=*"
         f"&gsrsearch={quote(query)}"
     )
@@ -426,7 +487,7 @@ async def _fetch_commons_image(session: ClientSession, query: str) -> io.BytesIO
         info = infos[0]
         mime = (info.get("mime") or "").lower()
         img_url = info.get("url") or ""
-        if mime in ("image/jpeg", "image/png", "image/webp") and img_url:
+        if mime in ("image/jpeg", "image/png", "image/webp") and img_url and not _is_bad_image_url(img_url):
             candidates.append(img_url)
 
     for img_url in candidates[:4]:
@@ -460,7 +521,7 @@ async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str) ->
                 s_data = await s_resp.json(content_type=None)
                 thumb = ((s_data.get("thumbnail") or {}).get("source")) or ""
                 orig = ((s_data.get("originalimage") or {}).get("source")) or ""
-                for candidate in (thumb, orig):
+                for candidate in (orig, thumb):
                     if candidate:
                         prepared = await _download_and_prepare(session, candidate)
                         if prepared is not None:
@@ -491,10 +552,10 @@ async def attach_images_to_slides(
         return [dict(item, _image_stream=None) for item in (slides_data or [])[:MAX_SLIDES] if isinstance(item, dict)]
 
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/1.6 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
+    headers = {"User-Agent": "pptx-telegram-bot/1.7 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
     enriched: list[dict] = []
     images_added = 0
-    limit_images = max(2, min(10, (max_images * 2 + 2) // 3))
+    limit_images = max(1, min(10, (max_images * 2 + 2) // 3))
     photo_theme = (directives.get("photo_theme") or "").strip()
 
     async with ClientSession(timeout=timeout, headers=headers) as session:
@@ -502,17 +563,19 @@ async def attach_images_to_slides(
             if not isinstance(item, dict):
                 continue
             copy_item = dict(item)
+            role = str(copy_item.get("role") or "content").lower()
             raw_query = str(copy_item.get("image_query") or "").strip()
-            fallback_query = str(copy_item.get("heading") or "").strip()
-            query = f"{photo_theme} {raw_query}".strip() if photo_theme else (raw_query or fallback_query)
             copy_item["_image_stream"] = None
+
+            # На заключительном слайде фото ставим только если явно задан image_query
+            query = f"{photo_theme} {raw_query}".strip() if (photo_theme and raw_query) else raw_query
+            if role == "conclusion" and not raw_query:
+                query = ""
 
             if query and images_added < limit_images:
                 stream = await fetch_image_for_query(session, query)
                 if stream is None and photo_theme and raw_query:
                     stream = await fetch_image_for_query(session, raw_query)
-                if stream is None and fallback_query:
-                    stream = await fetch_image_for_query(session, fallback_query)
                 if stream is not None:
                     copy_item["_image_stream"] = stream
                     images_added += 1
@@ -522,7 +585,11 @@ async def attach_images_to_slides(
     return enriched
 
 
-def _normalize_strict_order(slides: list[dict], lang_meta: dict[str, str], details: str) -> list[dict]:
+def _normalize_strict_order(
+    slides: list[dict], lang_meta: dict[str, str], target_count: int
+) -> list[dict]:
+    content_slides_needed = max(0, target_count - 1 - 3)  # минус титул, intro, facts, conclusion
+
     intro_slide: dict | None = None
     facts_slide: dict | None = None
     conclusion_slide: dict | None = None
@@ -577,25 +644,18 @@ def _normalize_strict_order(slides: list[dict], lang_meta: dict[str, str], detai
         }
 
     if conclusion_slide is None:
-        conclusion_bullets = [lang_meta["default_bullet"]]
-        if details:
-            conclusion_bullets.append(f"{lang_meta['details_label']}: {details}")
         conclusion_slide = {
             "role": "conclusion",
             "heading": lang_meta["conclusion_heading"],
             "lead": "",
-            "bullets": conclusion_bullets,
+            "bullets": [lang_meta["default_bullet"]],
             "fact": "",
             "image_query": "",
         }
-    elif details:
-        c_bullets = list(conclusion_slide.get("bullets") or [])
-        marker = f"{lang_meta['details_label']}: {details}"
-        if marker not in c_bullets:
-            c_bullets.append(marker)
-        conclusion_slide["bullets"] = c_bullets[:6]
 
-    return ([intro_slide] + body_slides + [facts_slide, conclusion_slide])[:MAX_SLIDES]
+    body_slides = body_slides[:content_slides_needed]
+    ordered = [intro_slide] + body_slides + [facts_slide, conclusion_slide]
+    return ordered[: max(1, target_count - 1)]
 
 
 def build_pptx(
@@ -603,7 +663,6 @@ def build_pptx(
     subtitle: str,
     slides_data: list[dict],
     lang_meta: dict[str, str],
-    details: str,
     directives: dict,
 ) -> bytes:
     palette = directives["palette"]
@@ -617,6 +676,7 @@ def build_pptx(
     safe_title = (title or lang_meta["default_title"]).strip()[:120]
     safe_subtitle = (subtitle or lang_meta["default_subtitle"]).strip()[:180]
 
+    # Титульный слайд (без сырого промпта деталей)
     slide = prs.slides.add_slide(blank)
     bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
     bg.fill.solid()
@@ -645,25 +705,17 @@ def build_pptx(
     sp.font.size = Pt(22)
     sp.font.color.rgb = palette["title_sub"]
 
-    if details:
-        det_box = slide.shapes.add_textbox(Inches(0.9), Inches(6.0), Inches(11.2), Inches(0.9))
-        dtf = det_box.text_frame
-        dtf.word_wrap = True
-        dp = dtf.paragraphs[0]
-        dp.text = f"{lang_meta['details_label']}: {details[:200]}"
-        dp.font.size = Pt(15)
-        dp.font.color.rgb = palette["title_sub"]
-
     total_slides = len(slides_data or [])
-    max_bullets = 3 if verbosity == "compact" else (6 if verbosity == "detailed" else 5)
+    max_bullets = 3 if verbosity == "compact" else (6 if verbosity == "detailed" else 4)
     bullet_pt = Pt(21 if verbosity == "compact" else (17 if verbosity == "detailed" else 19))
 
     for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
         if not isinstance(item, dict):
             continue
+        role = str(item.get("role") or "content").lower()
         heading = str(item.get("heading") or f"{idx}").strip()[:120]
         lead = "" if verbosity == "compact" else str(item.get("lead") or "").strip()[:240]
-        fact = "" if verbosity == "compact" else str(item.get("fact") or "").strip()[:220]
+        fact = "" if (verbosity == "compact" or role in ("facts", "conclusion")) else str(item.get("fact") or "").strip()[:220]
         bullets = item.get("bullets")
         if not isinstance(bullets, list):
             bullets = []
@@ -789,35 +841,35 @@ async def generate_deck(
     directives: dict,
 ) -> tuple[str, str, list[dict]]:
     content_slides = max(0, slide_count - 4)
-    image_hint_slides = 0 if directives.get("no_images") else max(2, min(10, (slide_count * 2 + 2) // 3))
+    image_hint_slides = 0 if directives.get("no_images") else max(1, min(10, (slide_count * 2 + 2) // 3))
 
     verbosity_rule = {
-        "compact": "CRITICAL: Keep text VERY concise and compressed. 2-3 short bullets per slide (6-11 words each), empty lead/fact if possible.",
-        "detailed": "CRITICAL: Provide rich, detailed text. 5-6 substantive bullets per slide (18-28 words each) with metrics, comparisons, and examples.",
-        "normal": "Provide 4-5 substantive bullets per slide (12-22 words each) with concrete examples and cause-and-effect.",
+        "compact": "Keep text VERY concise: 2-3 short bullets per slide (6-11 words each), empty lead/fact.",
+        "detailed": "Provide rich, detailed text: 5-6 bullets per slide (18-28 words each) with metrics and examples.",
+        "normal": "Medium text density: 3-4 clear, well-balanced bullets per slide (12-18 words each).",
     }[directives["verbosity"]]
 
     photo_rule = (
-        f"CRITICAL photo theme: all image_query values MUST relate to «{directives['photo_theme']}» combined with the slide topic."
+        f"All image_query values MUST match «{directives['photo_theme']}» + slide topic (real photography, NO logos/flags/banners)."
         if directives.get("photo_theme")
-        else "For image_query, use short English keywords (2-4 words for Wikimedia)."
+        else "Use short English photography keywords (2-4 words for Wikimedia, NO logos/flags/banners)."
     )
 
     details_block = (
-        f"MANDATORY USER DETAILS (must strictly shape style, text density, tone, and conclusion): {details}.\n"
+        f"Apply these user wishes naturally in the target language (NEVER paste raw instructions or 'Details:' into slides): {details}.\n"
         if details
         else ""
     )
 
     prompt = (
         f"You are an editor creating presentations. Topic: «{topic}». "
-        f"Write ALL text fields {lang_meta['prompt_lang']}. {verbosity_rule}\n"
+        f"Write ALL text {lang_meta['prompt_lang']}. {verbosity_rule}\n"
         f"{details_block}"
         "Follow this STRICT slide order in `slides`:\n"
         f"1) 1 slide with role='intro' (heading='{lang_meta['intro_heading']}').\n"
         f"2) {content_slides} slides with role='content'.\n"
         f"3) 1 slide with role='facts' (heading='{lang_meta['facts_heading']}').\n"
-        f"4) 1 slide with role='conclusion' (heading='{lang_meta['conclusion_heading']}', incorporating user details/ending).\n"
+        f"4) 1 slide with role='conclusion' (heading='{lang_meta['conclusion_heading']}', with final takeaway and polite closing in target language).\n"
         "Return ONLY valid JSON:\n"
         '{"title": "...", "subtitle": "...", '
         '"slides": [{"role": "intro", "heading": "...", "lead": "...", '
@@ -856,7 +908,7 @@ async def generate_deck(
 
     raw = await asyncio.to_thread(_call)
     title, subtitle, raw_slides = _parse_deck_json(raw, topic)
-    ordered = _normalize_strict_order(raw_slides, lang_meta, details)
+    ordered = _normalize_strict_order(raw_slides, lang_meta, slide_count)
     return title, subtitle, ordered
 
 
@@ -1062,7 +1114,11 @@ async def main() -> None:
 
         if mode == "lang":
             low = raw_text.lower()
-            mapped = {"украинский": "uk", "українська": "uk", "uk": "uk", "русский": "ru", "ru": "ru", "английский": "en", "english": "en", "en": "en"}.get(low)
+            mapped = {
+                "украинский": "uk", "українська": "uk", "uk": "uk",
+                "русский": "ru", "ru": "ru",
+                "английский": "en", "english": "en", "en": "en",
+            }.get(low)
             if mapped:
                 user_languages[uid] = mapped
                 user_custom_languages.pop(uid, None)
@@ -1086,7 +1142,7 @@ async def main() -> None:
             )
             return
 
-        topic, slide_count, _, lang_meta, details = parse_topic_count_lang_details(raw_text, uid)
+        topic, slide_count, lang_meta, details = parse_topic_count_lang_details(raw_text, uid)
         directives = parse_details_directives(details)
 
         wait_msg = await message.answer(
@@ -1098,7 +1154,7 @@ async def main() -> None:
             )
             enriched_slides = await attach_images_to_slides(slides, slide_count, directives)
             pptx_bytes = await asyncio.to_thread(
-                build_pptx, title, subtitle, enriched_slides, lang_meta, details, directives
+                build_pptx, title, subtitle, enriched_slides, lang_meta, directives
             )
             safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
             doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
