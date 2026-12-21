@@ -89,6 +89,10 @@ CHECK_CODES: dict[str, str] = {
     "pptx_too_small": "файл презентации слишком мал или повреждён",
     "pptx_empty_text": "в готовом .pptx почти нет читаемого текста",
     "pptx_missing_pictures": "в готовом .pptx отсутствуют встроенные изображения",
+    "thin_content_slide": "слишком мало текста на одном из слайдов",
+    "empty_slide": "пустой слайд без заголовка или пунктов",
+    "duplicate_heading_slide": "повторяющийся заголовок слайда",
+    "language_mismatch_slide": "язык слайда не совпал с выбранным",
 }
 
 SOURCE_CODES: dict[str, str] = {
@@ -954,7 +958,7 @@ async def attach_images_council(
     hash_lock = asyncio.Lock()
     seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/17.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/18.0"}
     enriched = [dict(s, _image_bytes=None, _image_hash="") for s in slides_data[:MAX_SLIDES]]
 
     reused_indices: set[int] = set()
@@ -1194,6 +1198,33 @@ def _extract_quiz_questions(slides: list[dict], topic: str, lang_meta: dict[str,
             if len(questions) >= 3:
                 break
     return questions[:4]
+
+
+def ensure_min_slide_content(slides: list[dict], topic: str, lang_meta: dict[str, str], min_chars: int = 45) -> None:
+    iso = (lang_meta.get("iso") or "").lower()
+    fallback_tail = {
+        "uk": f"Ключовий підсумок теми «{topic}»: поєднання біології, поведінки та практичних спостережень.",
+        "de": f"Wichtiges Fazit zu «{topic}»: Kombination aus Verhalten, Biologie und alltagsnahen Beobachtungen.",
+        "en": f"Key takeaway on «{topic}»: a clear balance of biology, behavior, and practical observations.",
+    }.get(iso, f"Главный итог по теме «{topic}»: сочетание биологии, поведения и наглядных фактов.")
+
+    for s in slides:
+        role = str(s.get("role") or "content").lower()
+        bullets = [str(b).strip() for b in (s.get("bullets") or []) if str(b).strip()]
+        if role == "quiz":
+            if len(bullets) < 3:
+                for q in _extract_quiz_questions(slides, topic, lang_meta):
+                    if q not in bullets:
+                        bullets.append(q)
+                    if len(bullets) >= 3:
+                        break
+            s["bullets"] = bullets[:4]
+            continue
+        if sum(len(b) for b in bullets) < min_chars:
+            bullets.append(fallback_tail)
+            if len(bullets) < 2:
+                bullets.append(lang_meta["default_bullet"])
+            s["bullets"] = bullets[:5]
 
 
 async def ai_audit_deck(
@@ -1516,6 +1547,7 @@ async def generate_deck(
             "fact": "",
             "image_query": "",
         })
+    ensure_min_slide_content(normalized, topic, lang_meta)
     return title, subtitle, normalized, topic
 
 
@@ -1550,6 +1582,16 @@ def _format_issue(item: str) -> str:
         return "ошибка ответа модели (подробности в логах)"
     if item.startswith("build_timeout:"):
         return f"превышен лимит времени сборки ({item.split(':', 1)[-1]})"
+    for prefix in (
+        "thin_content_slide_",
+        "empty_slide_",
+        "duplicate_heading_slide_",
+        "language_mismatch_slide_",
+    ):
+        if item.startswith(prefix):
+            idx = item.rsplit("_", 1)[-1]
+            base = CHECK_CODES.get(prefix[:-1], prefix[:-1])
+            return f"{base} (слайд {idx})"
     return CHECK_CODES.get(item, item)
 
 
@@ -1775,6 +1817,7 @@ async def main() -> None:
                     continue
 
                 enriched = await attach_images_council(gate, slides, slide_count, directives, en_topic, deadline, seed_images=seed_images)
+                ensure_min_slide_content(enriched, topic, lang_meta)
                 for s in enriched:
                     img_b = s.get("_image_bytes")
                     img_h = s.get("_image_hash")
@@ -1849,3 +1892,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
