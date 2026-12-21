@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import io
 import json
 import logging
@@ -18,6 +19,7 @@ import math
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -38,7 +40,6 @@ from aiogram.types import (
 from aiohttp import ClientSession, ClientTimeout, web
 from google import genai
 from google.genai import types
-from font_roboto import Roboto, RobotoBold
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
@@ -63,7 +64,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "6"
+VERSION = "7"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -980,6 +981,29 @@ PX = 120          # пикселей на дюйм: слайд 13.333×7.5" → 
 EMU = 914400      # единиц pptx в дюйме
 
 
+def load_fonts() -> tuple[str, str] | None:
+    """Шрифты для PDF. Если их нет в requirements.txt, бот ставит их сам."""
+    for attempt in range(2):
+        try:
+            from font_roboto import Roboto, RobotoBold
+            return Roboto, RobotoBold
+        except ImportError:
+            if attempt:
+                break
+            try:
+                subprocess.run([sys.executable, "-m", "pip", "install", "fonts", "font-roboto"],
+                               check=True, timeout=180)
+                importlib.invalidate_caches()
+            except Exception as exc:
+                log.warning("Не удалось установить шрифты: %s", exc)
+                break
+    log.warning("Шрифтов нет: PDF отправляться не будет, pptx работает")
+    return None
+
+
+FONTS = load_fonts()
+
+
 def wrap_text(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
     lines, line = [], ""
     for word in text.split():
@@ -1008,7 +1032,7 @@ def draw_textbox(page: Image.Image, shape, box: tuple) -> None:
             continue
         style = para.runs[0].font
         size = style.size.pt * PX / 72
-        font = ImageFont.truetype(RobotoBold if style.bold else Roboto, round(size))
+        font = ImageFont.truetype(FONTS[1 if style.bold else 0], round(size))
         color = hex_rgb(str(style.color.rgb))
         for line in wrap_text(para.text, font, w - 2 * pad_x):
             rows.append([line, font, color, para.alignment, size * 1.2])
@@ -1215,11 +1239,12 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             photos = await fetch_photos([sl["image_query"] for sl in deck["slides"]],
                                         deck["mood_word"], deck["mood"], bright=deck["bright"])
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
-            try:
-                pdf = await asyncio.to_thread(build_pdf, data)
-            except Exception:
-                log.exception("PDF не получился, отправляю только pptx")
-                pdf = None
+            pdf = None
+            if FONTS:
+                try:
+                    pdf = await asyncio.to_thread(build_pdf, data)
+                except Exception:
+                    log.exception("PDF не получился, отправляю только pptx")
             return deck, photos, data, pdf
 
         beat = asyncio.create_task(heartbeat())
