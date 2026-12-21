@@ -34,10 +34,45 @@ logger = logging.getLogger("pptx-bot")
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 DEFAULT_SLIDES = 6
+DEFAULT_LANG = "ru"
 MIN_SLIDES = 3
 MAX_SLIDES = 12
 
+LANG_META: dict[str, dict[str, str]] = {
+    "uk": {
+        "flag": "🇺🇦",
+        "name": "Українська",
+        "prompt_lang": "українською мовою",
+        "default_title": "Презентація",
+        "default_subtitle": "Ключові ідеї, приклади та факти",
+        "default_bullet": "Ключові деталі та приклади за темою.",
+        "fact_label": "Цікавий факт",
+        "slides_word": "слайдів",
+    },
+    "ru": {
+        "flag": "🇷🇺",
+        "name": "Русский",
+        "prompt_lang": "на русском языке",
+        "default_title": "Презентация",
+        "default_subtitle": "Ключевые идеи, примеры и факты",
+        "default_bullet": "Ключевые детали и примеры по теме.",
+        "fact_label": "Интересный факт",
+        "slides_word": "слайдов",
+    },
+    "en": {
+        "flag": "🇬🇧",
+        "name": "English",
+        "prompt_lang": "in English",
+        "default_title": "Presentation",
+        "default_subtitle": "Key ideas, examples, and facts",
+        "default_bullet": "Key details and examples on the topic.",
+        "fact_label": "Fun fact",
+        "slides_word": "slides",
+    },
+}
+
 user_slide_counts: dict[int, int] = {}
+user_languages: dict[int, str] = {}
 awaiting_topic_users: set[int] = set()
 
 
@@ -52,42 +87,71 @@ def clamp_slides(count: int) -> int:
     return max(MIN_SLIDES, min(MAX_SLIDES, count))
 
 
-def build_slides_keyboard(selected: int) -> InlineKeyboardMarkup:
-    options = [4, 6, 8, 10]
-    buttons = [
+def normalize_lang(lang: str | None) -> str:
+    code = (lang or "").strip().lower()
+    if code in LANG_META:
+        return code
+    return DEFAULT_LANG
+
+
+def build_controls_keyboard(selected_slides: int, selected_lang: str) -> InlineKeyboardMarkup:
+    lang_code = normalize_lang(selected_lang)
+    slide_options = [4, 6, 8, 10]
+    slide_row = [
         InlineKeyboardButton(
-            text=f"✓ {n} слайдов" if n == selected else f"{n} слайдов",
+            text=f"✓ {n}" if n == selected_slides else f"{n}",
             callback_data=f"slides:{n}",
         )
-        for n in options
+        for n in slide_options
     ]
-    return InlineKeyboardMarkup(inline_keyboard=[buttons[:2], buttons[2:]])
+    lang_row = [
+        InlineKeyboardButton(
+            text=f"✓ {meta['flag']} {meta['name']}" if code == lang_code else f"{meta['flag']} {meta['name']}",
+            callback_data=f"lang:{code}",
+        )
+        for code, meta in LANG_META.items()
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[slide_row, lang_row])
 
 
-def parse_topic_and_count(raw_text: str, user_id: int) -> tuple[str, int]:
+def parse_topic_count_and_lang(raw_text: str, user_id: int) -> tuple[str, int, str]:
     text = raw_text.strip()
     default_count = clamp_slides(user_slide_counts.get(user_id, DEFAULT_SLIDES))
+    default_lang = normalize_lang(user_languages.get(user_id, DEFAULT_LANG))
 
-    patterns = [
-        r"(?:на\s+)?(\d{1,2})\s*(?:слайд(?:а|ов|ы)?|slides?)\b",
+    slide_patterns = [
+        r"(?:на\s+|по\s+)?(\d{1,2})\s*(?:слайд(?:а|ов|ы|ів)?|slides?)\b",
         r"\b(\d{1,2})\s*сл\.?\b",
     ]
     found_count: int | None = None
     cleaned = text
 
-    for pat in patterns:
+    for pat in slide_patterns:
         match = re.search(pat, cleaned, flags=re.IGNORECASE)
         if match:
             found_count = clamp_slides(int(match.group(1)))
             cleaned = re.sub(pat, " ", cleaned, count=1, flags=re.IGNORECASE)
             break
 
-    cleaned = re.sub(r"\s*[-–—:,]+\s*", " ", cleaned)
+    lang_patterns = [
+        (r"\b(?:українськ(?:а|ою|ий|ому)?|укр|uk|ua)\b", "uk"),
+        (r"\b(?:русск(?:ий|ая|ом|ому)?|русс|rus|ru)\b", "ru"),
+        (r"\b(?:англійськ(?:а|ою|ий)?|англ|английск(?:ий|ая|ом|ому)?|english|eng|en)\b", "en"),
+    ]
+    found_lang: str | None = None
+    for pat, code in lang_patterns:
+        if re.search(pat, cleaned, flags=re.IGNORECASE):
+            found_lang = code
+            cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
+            break
+
+    cleaned = re.sub(r"\s*[-–—:,()\[\]]+\s*", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?;:-")
 
     topic = cleaned if cleaned else text
     slide_count = found_count if found_count is not None else default_count
-    return topic, slide_count
+    lang_code = found_lang if found_lang is not None else default_lang
+    return topic, slide_count, lang_code
 
 
 def _sanitize_query(query: str) -> str:
@@ -221,7 +285,7 @@ async def fetch_image_for_query(session: ClientSession, query: str) -> io.BytesI
 async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> list[dict]:
     timeout = ClientTimeout(total=15)
     headers = {
-        "User-Agent": "pptx-telegram-bot/1.2 (https://github.com/fw2r565dgg-creator/pptx-bot)"
+        "User-Agent": "pptx-telegram-bot/1.3 (https://github.com/fw2r565dgg-creator/pptx-bot)"
     }
     enriched: list[dict] = []
     images_added = 0
@@ -245,7 +309,13 @@ async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> l
                     copy_item["_image_stream"] = stream
                     images_added += 1
             else:
-                logger.info("Slide %d skipped image (query=%r, added=%d/%d)", idx, query, images_added, limit_images)
+                logger.info(
+                    "Slide %d skipped image (query=%r, added=%d/%d)",
+                    idx,
+                    query,
+                    images_added,
+                    limit_images,
+                )
 
             enriched.append(copy_item)
 
@@ -253,7 +323,8 @@ async def attach_images_to_slides(slides_data: list[dict], max_images: int) -> l
     return enriched
 
 
-def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
+def build_pptx(title: str, subtitle: str, slides_data: list[dict], lang_code: str) -> bytes:
+    meta = LANG_META[normalize_lang(lang_code)]
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -266,10 +337,9 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
     text_muted = RGBColor(71, 85, 105)
     fact_bg = RGBColor(226, 232, 240)
 
-    safe_title = (title or "Презентация").strip()[:120]
-    safe_subtitle = (subtitle or "Ключевые идеи, примеры и факты").strip()[:180]
+    safe_title = (title or meta["default_title"]).strip()[:120]
+    safe_subtitle = (subtitle or meta["default_subtitle"]).strip()[:180]
 
-    # Титульный слайд
     slide = prs.slides.add_slide(blank)
     bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
     bg.fill.solid()
@@ -298,12 +368,11 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
     sp.font.size = Pt(22)
     sp.font.color.rgb = RGBColor(191, 219, 254)
 
-    # Слайды контента
     total_slides = len(slides_data or [])
     for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
         if not isinstance(item, dict):
             continue
-        heading = str(item.get("heading") or f"Слайд {idx}").strip()[:120]
+        heading = str(item.get("heading") or f"{idx}").strip()[:120]
         lead = str(item.get("lead") or "").strip()[:240]
         fact = str(item.get("fact") or "").strip()[:220]
         bullets = item.get("bullets")
@@ -316,7 +385,6 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
         s_bg.fill.fore_color.rgb = light_bg
         s_bg.line.fill.background()
 
-        # Верхняя полоса и номер слайда
         top_bar = slide.shapes.add_shape(1, Inches(0.7), Inches(0.42), Inches(0.12), Inches(0.72))
         top_bar.fill.solid()
         top_bar.fill.fore_color.rgb = accent
@@ -340,7 +408,7 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
         img_stream: io.BytesIO | None = item.get("_image_stream")
         clean_bullets = [str(b).strip()[:280] for b in bullets if str(b).strip()][:5]
         if not clean_bullets:
-            clean_bullets = ["Ключевые детали и примеры по теме."]
+            clean_bullets = [meta["default_bullet"]]
 
         text_width = Inches(6.55) if img_stream is not None else Inches(11.8)
         y_cursor = Inches(1.35)
@@ -374,11 +442,13 @@ def build_pptx(title: str, subtitle: str, slides_data: list[dict]) -> bytes:
             f_card.fill.fore_color.rgb = fact_bg
             f_card.line.fill.background()
 
-            f_box = slide.shapes.add_textbox(Inches(0.88), Inches(6.35), text_width - Inches(0.35), Inches(0.65))
+            f_box = slide.shapes.add_textbox(
+                Inches(0.88), Inches(6.35), text_width - Inches(0.35), Inches(0.65)
+            )
             f_tf = f_box.text_frame
             f_tf.word_wrap = True
             fp = f_tf.paragraphs[0]
-            fp.text = f"Интересный факт: {fact}"
+            fp.text = f"{meta['fact_label']}: {fact}"
             fp.font.size = Pt(14)
             fp.font.bold = True
             fp.font.color.rgb = text_dark
@@ -423,23 +493,25 @@ def _parse_deck_json(raw_text: str, fallback_topic: str) -> tuple[str, str, list
 
 
 async def generate_deck(
-    client: genai.Client, topic: str, slide_count: int
+    client: genai.Client, topic: str, slide_count: int, lang_code: str
 ) -> tuple[str, str, list[dict]]:
+    meta = LANG_META[normalize_lang(lang_code)]
     content_slides = max(2, slide_count - 1)
     image_hint_slides = max(2, min(8, (slide_count * 2 + 2) // 3))
 
     prompt = (
-        f"Ты — редактор и автор увлекательных презентаций. Создай глубокую, живую и понятную "
-        f"презентацию на тему: «{topic}». Избегай общих фраз и канцелярита — добавляй конкретику, "
-        f"сравнения, примеры из жизни и причинно-следственные связи.\n"
-        "Верни строго валидный JSON без пояснений и markdown-разметки в формате:\n"
-        '{"title": "Цепляющее название", "subtitle": "Короткий подзаголовок на 1 строку", '
-        '"slides": [{"heading": "Живой заголовок", "lead": "Короткая вводная фраза (1 предложение)", '
-        '"bullets": ["Развёрнутый тезис с примером или цифрой", "Ещё тезис"], '
-        '"fact": "Короткий увлекательный факт по теме слайда", "image_query": "2-4 english words"}]} '
-        f"Сделай ровно {content_slides} содержательных слайдов контента (вместе с титульным будет {slide_count} слайдов) на русском языке. "
-        "На каждом слайде дай 4-5 содержательных тезисов (12-22 слова каждый). "
-        f"Для {image_hint_slides} слайдов укажи простой image_query на английском (2-4 слова для поиска фото на Wikimedia), для остальных оставь пустую строку."
+        f"You are an editor creating engaging presentations. Create a deep, vivid, clear presentation "
+        f"about: «{topic}». Write ALL text fields (title, subtitle, heading, lead, bullets, fact) "
+        f"{meta['prompt_lang']}. Avoid generic filler; include concrete examples, comparisons, and cause-and-effect.\n"
+        "Return ONLY valid JSON without markdown fences or explanations:\n"
+        '{"title": "Catchy title", "subtitle": "Short 1-line subtitle", '
+        '"slides": [{"heading": "Slide heading", "lead": "Short 1-sentence intro", '
+        '"bullets": ["Detailed bullet with example or metric", "Another bullet"], '
+        '"fact": "Short interesting fact", "image_query": "2-4 english words"}]} '
+        f"Create exactly {content_slides} content slides (so with the title slide it is about {slide_count} slides). "
+        "Provide 4-5 substantive bullets per slide (12-22 words each). "
+        f"For {image_hint_slides} slides, set image_query to short English keywords (2-4 words for Wikimedia), "
+        "and leave image_query empty for the rest."
     )
 
     def _call() -> str:
@@ -502,30 +574,56 @@ async def main() -> None:
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
-        selected = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        selected_slides = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        selected_lang = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
+        lang_name = LANG_META[selected_lang]["name"]
         await message.answer(
-            "Привет! Выбери число слайдов кнопками или командой /slides 7.\n"
-            "Также можно написать прямо в теме: «Космос 8 слайдов».",
-            reply_markup=build_slides_keyboard(selected),
+            f"Привет! Выбери число слайдов и язык (сейчас: {lang_name}).\n"
+            "Команды: /slides 7, /lang uk|ru|en.\n"
+            "Можно указать прямо в теме: «Космос 8 слайдов английский».",
+            reply_markup=build_controls_keyboard(selected_slides, selected_lang),
         )
 
     @dp.message(Command("slides"))
     async def cmd_slides(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         parts = (message.text or "").split(maxsplit=1)
+        selected_lang = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         if len(parts) == 2 and parts[1].strip().isdigit():
             count = clamp_slides(int(parts[1].strip()))
             user_slide_counts[uid] = count
             await message.answer(
-                f"Установлено: {count} слайдов (диапазон {MIN_SLIDES}–{MAX_SLIDES}).",
-                reply_markup=build_slides_keyboard(count),
+                f"Установлено: {count} слайдов ({MIN_SLIDES}–{MAX_SLIDES}).",
+                reply_markup=build_controls_keyboard(count, selected_lang),
             )
             return
 
-        selected = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        selected_slides = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
         await message.answer(
-            f"Выбери число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
-            reply_markup=build_slides_keyboard(selected),
+            f"Выбери число слайдов ({MIN_SLIDES}–{MAX_SLIDES}) и язык:",
+            reply_markup=build_controls_keyboard(selected_slides, selected_lang),
+        )
+
+    @dp.message(Command("lang"))
+    async def cmd_lang(message: Message) -> None:
+        uid = message.from_user.id if message.from_user else 0
+        parts = (message.text or "").split(maxsplit=1)
+        selected_slides = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        if len(parts) == 2:
+            raw_code = parts[1].strip().lower()
+            mapped = {"ua": "uk", "ukr": "uk", "rus": "ru", "eng": "en"}.get(raw_code, raw_code)
+            if mapped in LANG_META:
+                user_languages[uid] = mapped
+                await message.answer(
+                    f"Язык презентаций: {LANG_META[mapped]['name']}.",
+                    reply_markup=build_controls_keyboard(selected_slides, mapped),
+                )
+                return
+
+        selected_lang = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
+        await message.answer(
+            "Выбери язык презентации:",
+            reply_markup=build_controls_keyboard(selected_slides, selected_lang),
         )
 
     @dp.callback_query(F.data.startswith("slides:"))
@@ -538,15 +636,44 @@ async def main() -> None:
 
         count = clamp_slides(int(raw_val))
         user_slide_counts[uid] = count
+        lang_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         awaiting_topic_users.add(uid)
 
         if callback.message:
             try:
-                await callback.message.edit_reply_markup(reply_markup=build_slides_keyboard(count))
+                await callback.message.edit_reply_markup(
+                    reply_markup=build_controls_keyboard(count, lang_code)
+                )
             except TelegramBadRequest:
                 pass
-            await callback.message.answer(f"Ок, сделаю {count} слайдов. Теперь отправь тему.")
+            await callback.message.answer(
+                f"Ок, {count} слайдов ({LANG_META[lang_code]['name']}). Теперь отправь тему."
+            )
         await callback.answer(f"{count} слайдов")
+
+    @dp.callback_query(F.data.startswith("lang:"))
+    async def on_lang_callback(callback: CallbackQuery) -> None:
+        uid = callback.from_user.id if callback.from_user else 0
+        raw_code = (callback.data or "").split(":", maxsplit=1)[-1]
+        if raw_code not in LANG_META:
+            await callback.answer()
+            return
+
+        user_languages[uid] = raw_code
+        count = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
+        awaiting_topic_users.add(uid)
+
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=build_controls_keyboard(count, raw_code)
+                )
+            except TelegramBadRequest:
+                pass
+            await callback.message.answer(
+                f"Язык переключён на {LANG_META[raw_code]['name']}. Теперь отправь тему."
+            )
+        await callback.answer(LANG_META[raw_code]["name"])
 
     @dp.message(F.text)
     async def handle_topic(message: Message) -> None:
@@ -555,19 +682,26 @@ async def main() -> None:
             return
 
         uid = message.from_user.id if message.from_user else 0
-        topic, slide_count = parse_topic_and_count(raw_text, uid)
+        topic, slide_count, lang_code = parse_topic_count_and_lang(raw_text, uid)
         awaiting_topic_users.discard(uid)
+        lang_meta = LANG_META[lang_code]
 
         wait_msg = await message.answer(
-            f"Генерирую презентацию ({slide_count} слайдов) и подбираю картинки..."
+            f"Генерирую презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']}) и подбираю картинки..."
         )
         try:
-            title, subtitle, slides = await generate_deck(client, topic[:500], slide_count)
+            title, subtitle, slides = await generate_deck(
+                client, topic[:500], slide_count, lang_code
+            )
             enriched_slides = await attach_images_to_slides(slides, slide_count)
-            pptx_bytes = await asyncio.to_thread(build_pptx, title, subtitle, enriched_slides)
+            pptx_bytes = await asyncio.to_thread(
+                build_pptx, title, subtitle, enriched_slides, lang_code
+            )
             safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
-            doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
-            await message.answer_document(doc, caption=f"{title} ({len(enriched_slides) + 1} слайдов)")
+            doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}_{lang_code}.pptx")
+            await message.answer_document(
+                doc, caption=f"{title} ({len(enriched_slides) + 1} {lang_meta['slides_word']})"
+            )
         except Exception as exc:
             logger.exception("Presentation generation failed")
             await message.answer(f"Не удалось собрать презентацию: {exc}")
