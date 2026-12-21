@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramUnauthorizedError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -64,7 +64,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "7"
+VERSION = "8"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -107,7 +107,7 @@ BACKGROUNDS = {
     r"кошк|кошеч|кошен|котик|котят|\bкот(ы|ов|ики)?\b|\bcats?\b|kitten": ["cat", "paw", "yarn", "fish"],
     r"космос|планет|space": ["planet", "rocket", "star"],
     r"цвет[ыо]|квіт|flower": ["flower", "leaf", "sun"],
-    r"природ|лес|ліс|nature": ["tree", "leaf", "mountain", "sun"],
+    r"природ|дерев|лес|ліс|nature|tree": ["tree", "leaf", "mountain", "sun"],
     r"море|океан|sea|ocean": ["wave", "fish", "drop", "sun"],
     r"спорт|футбол|sport": ["ball", "star", "crown"],
     r"музык|музик|music": ["music", "star", "heart"],
@@ -337,6 +337,7 @@ Topic (may be written in any language, may contain typos): {json.dumps(topic, en
 Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
 
 Write ALL visible text in {lang}. Translate the topic if needed and give it a natural title.
+If the topic contains a false premise, correct it instead of repeating it.
 Return JSON with:
 - title, subtitle
 - theme: one of {", ".join(THEMES)} (fit the topic)
@@ -348,7 +349,7 @@ Return JSON with:
 - slides: EXACTLY {count} slides. The first introduces the topic{", the last is a conclusion" if count > 1 else ""}.
   Each: heading (max 7 words), lead (1 sentence), bullets (3-4 full informative sentences, max 20 words each),
   fact (1 surprising true fact, max 22 words), image_query (2-3 ENGLISH words for a stock photo search).
-- quiz: {"4 questions with short answers, each answerable from the slides" if quiz else "empty list"}
+- quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list"}
 - quiz_heading, fact_label, answers_label, thanks: short labels in {lang}.
 Use only facts you are sure about. No markdown. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
@@ -397,7 +398,11 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
-    known = next((v for k, v in BACKGROUNDS.items() if re.search(k, background.lower())), None)
+    # собираем рисунки по ВСЕМ словам, а не только по первому
+    known = list(dict.fromkeys(
+        icon for pattern, names in BACKGROUNDS.items()
+        if re.search(pattern, background.lower())
+        for icon in names))
     if known:
         icons = known
     elif background and data.get("background_match") is False:
@@ -1294,6 +1299,22 @@ async def _ok() -> web.Response:
     return web.Response(text="ok")
 
 
+async def keep_awake() -> None:
+    """Пингует свой же адрес, чтобы бесплатный Render не усыплял бота."""
+    url = (os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")  # Render задаёт сам
+    if not url:
+        log.warning("RENDER_EXTERNAL_URL не задан: самопинг выключен")
+        return
+    async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(f"{url}/health") as r:
+                    log.info("Самопинг: %s", r.status)
+            except Exception as exc:
+                log.warning("Самопинг не удался: %s", type(exc).__name__)
+
+
 async def main() -> None:
     missing = [n for n in ("BOT_TOKEN", "GEMINI_API_KEY") if not (os.getenv(n) or "").strip()]
     if missing:
@@ -1302,22 +1323,32 @@ async def main() -> None:
         log.warning("Нет ключей Pixabay/Pexels: фото будут только из Wikimedia")
 
     runner = await start_web_server()
+    pinger = asyncio.create_task(keep_awake())
     bot = Bot(os.environ["BOT_TOKEN"].strip())
     dp = build_dispatcher(Gemini(os.environ["GEMINI_API_KEY"].strip()), Store(SETTINGS_FILE))
     try:
-        await bot.delete_webhook(drop_pending_updates=False)
-        await bot.set_my_commands([
-            BotCommand(command="start", description="Меню"),
-            BotCommand(command="slides", description="Число слайдов"),
-            BotCommand(command="lang", description="Язык"),
-            BotCommand(command="details", description="Пожелания"),
-            BotCommand(command="bg", description="Фон"),
-            BotCommand(command="mood", description="Настроение фото"),
-            BotCommand(command="check", description="Проверить фото"),
-            BotCommand(command="cancel", description="Отмена"),
-        ])
-        await dp.start_polling(bot)  # сам корректно завершается по SIGINT/SIGTERM
+        while True:
+            try:
+                await bot.delete_webhook(drop_pending_updates=False)
+                await bot.set_my_commands([
+                    BotCommand(command="start", description="Меню"),
+                    BotCommand(command="slides", description="Число слайдов"),
+                    BotCommand(command="lang", description="Язык"),
+                    BotCommand(command="details", description="Пожелания"),
+                    BotCommand(command="bg", description="Фон"),
+                    BotCommand(command="mood", description="Настроение фото"),
+                    BotCommand(command="check", description="Проверить фото"),
+                    BotCommand(command="cancel", description="Отмена"),
+                ])
+                await dp.start_polling(bot, close_bot_session=False)
+                break  # обычная остановка по SIGINT/SIGTERM
+            except TelegramUnauthorizedError:
+                raise SystemExit("Неверный BOT_TOKEN")
+            except Exception:
+                log.exception("Бот упал, перезапуск через 10 секунд")
+                await asyncio.sleep(10)
     finally:
+        pinger.cancel()
         await bot.session.close()
         await runner.cleanup()
 
