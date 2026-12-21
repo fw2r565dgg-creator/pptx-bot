@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -7,6 +8,7 @@ import random
 import re
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -36,6 +38,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pptx-bot")
 
+# --- Конфигурация моделей и бюджетов ---
 MODEL_NAME = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
 _FALLBACK_RAW = (os.getenv("GEMINI_FALLBACK_MODELS") or "gemini-2.5-flash-lite").strip()
 MODEL_CANDIDATES = list(
@@ -55,8 +58,10 @@ PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 
 MIN_PHOTO_SCORE = 7
-DECK_BUDGET_SECONDS = float(os.getenv("DECK_BUDGET_SECONDS") or "120")
-PHOTO_CONCURRENCY = 3
+DECK_BUDGET_BASE_SECONDS = float(os.getenv("DECK_BUDGET_BASE_SECONDS") or "120")
+DECK_BUDGET_MAX_SECONDS = float(os.getenv("DECK_BUDGET_MAX_SECONDS") or "300")
+PHOTO_CONCURRENCY = 2
+GEMINI_CONCURRENCY = 2
 
 DEFAULT_SLIDES = 6
 DEFAULT_LANG = "ru"
@@ -321,6 +326,9 @@ user_languages: dict[int, str] = {}
 user_custom_languages: dict[int, str] = {}
 user_details: dict[int, str] = {}
 awaiting_input: dict[int, str] = {}
+settings_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+active_builds: set[int] = set()
+build_state_lock = asyncio.Lock()
 
 
 @dataclass
@@ -334,6 +342,55 @@ class Deadline:
 
     def has_time(self, reserve_s: float = 8.0) -> bool:
         return self.remaining > reserve_s
+
+
+class GeminiGate:
+    """Единый контроллер параллелизма для Gemini API (защита от 429/503 и гонок)."""
+
+    def __init__(self, client: genai.Client, concurrency: int = GEMINI_CONCURRENCY) -> None:
+        self.client = client
+        self._sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def generate_content(
+        self, model: str, contents: list | str, config: types.GenerateContentConfig
+    ) -> types.GenerateContentResponse:
+        async with self._sem:
+            return await asyncio.to_thread(
+                self.client.models.generate_content,
+                model=model,
+                contents=contents,
+                config=config,
+            )
+
+    async def generate_images(
+        self, model: str, prompt: str, config: types.GenerateImagesConfig
+    ) -> object:
+        async with self._sem:
+            return await asyncio.to_thread(
+                self.client.models.generate_images,
+                model=model,
+                prompt=prompt,
+                config=config,
+            )
+
+
+def expected_body_slides_count(slide_count: int) -> int:
+    """Количество слайдов после титульного, которое реально возвращает _normalize_strict_order."""
+    clamped = clamp_slides(slide_count)
+    if clamped <= 2:
+        return 1
+    if clamped == 3:
+        return 2
+    if clamped == 4:
+        return 3
+    return max(1, clamped - 1)
+
+
+def calc_deck_budget(slide_count: int, details: str) -> float:
+    extra_slides = max(0, slide_count - 8)
+    extra_details = 35.0 if len((details or "").strip()) > 120 else 0.0
+    budget = DECK_BUDGET_BASE_SECONDS + extra_slides * 8.5 + extra_details
+    return max(DECK_BUDGET_BASE_SECONDS, min(DECK_BUDGET_MAX_SECONDS, budget))
 
 
 def require_env(name: str) -> str:
@@ -566,7 +623,23 @@ def _is_bad_image_url(url: str) -> bool:
     return any(w in low for w in BAD_IMAGE_WORDS)
 
 
-def _prepare_image_bytes(raw_bytes: bytes) -> io.BytesIO | None:
+def _image_digest(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes).hexdigest()[:16]
+
+
+def _dhash_rgb(img: Image.Image, hash_size: int = 8) -> str:
+    """Разностный хеш (dHash) для отлова кропов и лёгкой обработки одинаковых фото."""
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
+    px = list(gray.getdata())
+    bits: list[str] = []
+    for r in range(hash_size):
+        row_start = r * (hash_size + 1)
+        for c in range(hash_size):
+            bits.append("1" if px[row_start + c] > px[row_start + c + 1] else "0")
+    return f"{int(''.join(bits), 2):016x}"
+
+
+def _prepare_image_bytes(raw_bytes: bytes) -> tuple[io.BytesIO, str] | None:
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             w, h = img.size
@@ -577,15 +650,18 @@ def _prepare_image_bytes(raw_bytes: bytes) -> io.BytesIO | None:
             if sum(stat.stddev) / 3.0 < 18.0:
                 return None
             rgb.thumbnail((1280, 720))
+            digest = _dhash_rgb(rgb)
             out = io.BytesIO()
             rgb.save(out, format="JPEG", quality=88)
             out.seek(0)
-            return out
+            return out, digest
     except Exception:
         return None
 
 
-async def _download_and_prepare(session: ClientSession, img_url: str) -> io.BytesIO | None:
+async def _download_and_prepare(
+    session: ClientSession, img_url: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     if _is_bad_image_url(img_url):
         return None
     try:
@@ -598,15 +674,23 @@ async def _download_and_prepare(session: ClientSession, img_url: str) -> io.Byte
             raw = await resp.read()
             if not raw or len(raw) > 12_000_000:
                 return None
-            return await asyncio.to_thread(_prepare_image_bytes, raw)
+            prepared = await asyncio.to_thread(_prepare_image_bytes, raw)
+            if prepared is None:
+                return None
+            stream, digest = prepared
+            if digest in seen_hashes:
+                return None
+            return stream, digest
     except Exception:
         return None
 
 
-async def _fetch_pexels_image(session: ClientSession, query: str) -> io.BytesIO | None:
+async def _fetch_pexels_image(
+    session: ClientSession, query: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     if not PEXELS_API_KEY:
         return None
-    url = f"https://api.pexels.com/v1/search?query={quote(query)}&per_page=4&orientation=landscape"
+    url = f"https://api.pexels.com/v1/search?query={quote(query)}&per_page=5&orientation=landscape"
     async with session.get(url, headers={"Authorization": PEXELS_API_KEY}) as resp:
         if resp.status != 200:
             return None
@@ -614,18 +698,20 @@ async def _fetch_pexels_image(session: ClientSession, query: str) -> io.BytesIO 
     for photo in data.get("photos") or []:
         src = (photo.get("src") or {}).get("large") or (photo.get("src") or {}).get("medium") or ""
         if src:
-            prepared = await _download_and_prepare(session, src)
+            prepared = await _download_and_prepare(session, src, seen_hashes)
             if prepared is not None:
                 return prepared
     return None
 
 
-async def _fetch_pixabay_image(session: ClientSession, query: str) -> io.BytesIO | None:
+async def _fetch_pixabay_image(
+    session: ClientSession, query: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     if not PIXABAY_API_KEY:
         return None
     url = (
         f"https://pixabay.com/api/?key={quote(PIXABAY_API_KEY)}"
-        f"&q={quote(query)}&image_type=photo&orientation=horizontal&per_page=5&safesearch=true"
+        f"&q={quote(query)}&image_type=photo&orientation=horizontal&per_page=6&safesearch=true"
     )
     async with session.get(url) as resp:
         if resp.status != 200:
@@ -634,13 +720,15 @@ async def _fetch_pixabay_image(session: ClientSession, query: str) -> io.BytesIO
     for hit in data.get("hits") or []:
         src = hit.get("largeImageURL") or hit.get("webformatURL") or ""
         if src:
-            prepared = await _download_and_prepare(session, src)
+            prepared = await _download_and_prepare(session, src, seen_hashes)
             if prepared is not None:
                 return prepared
     return None
 
 
-async def _fetch_commons_image(session: ClientSession, query: str) -> io.BytesIO | None:
+async def _fetch_commons_image(
+    session: ClientSession, query: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     url = (
         "https://commons.wikimedia.org/w/api.php"
         "?action=query&generator=search&gsrnamespace=6&gsrlimit=8"
@@ -661,13 +749,15 @@ async def _fetch_commons_image(session: ClientSession, query: str) -> io.BytesIO
             and img_url
             and not _is_bad_image_url(img_url)
         ):
-            prepared = await _download_and_prepare(session, img_url)
+            prepared = await _download_and_prepare(session, img_url, seen_hashes)
             if prepared is not None:
                 return prepared
     return None
 
 
-async def _fetch_openverse_image(session: ClientSession, query: str) -> io.BytesIO | None:
+async def _fetch_openverse_image(
+    session: ClientSession, query: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     url = f"https://api.openverse.org/v1/images/?q={quote(query)}&page_size=6"
     async with session.get(url) as resp:
         if resp.status != 200:
@@ -676,13 +766,15 @@ async def _fetch_openverse_image(session: ClientSession, query: str) -> io.Bytes
     for item in data.get("results") or []:
         img_url = item.get("url") or ""
         if img_url and not _is_bad_image_url(img_url):
-            prepared = await _download_and_prepare(session, img_url)
+            prepared = await _download_and_prepare(session, img_url, seen_hashes)
             if prepared is not None:
                 return prepared
     return None
 
 
-async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str) -> io.BytesIO | None:
+async def _fetch_wikipedia_fallback_image(
+    session: ClientSession, query: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     search_url = (
         "https://en.wikipedia.org/w/api.php"
         "?action=query&list=search&srlimit=3&format=json&origin=*"
@@ -708,7 +800,7 @@ async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str) ->
                     ((s_data.get("thumbnail") or {}).get("source")) or "",
                 ):
                     if src:
-                        prepared = await _download_and_prepare(session, src)
+                        prepared = await _download_and_prepare(session, src, seen_hashes)
                         if prepared is not None:
                             return prepared
         except Exception:
@@ -716,7 +808,9 @@ async def _fetch_wikipedia_fallback_image(session: ClientSession, query: str) ->
     return None
 
 
-async def call_optional_claude(prompt: str, timeout_s: float = 10.0) -> str | None:
+async def call_optional_claude(
+    session: ClientSession, prompt: str, timeout_s: float = 10.0
+) -> str | None:
     if not CLAUDE_API_KEY or not CLAUDE_MODEL:
         return None
     headers = {
@@ -731,27 +825,29 @@ async def call_optional_claude(prompt: str, timeout_s: float = 10.0) -> str | No
         "messages": [{"role": "user", "content": prompt}],
     }
     try:
-        async with ClientSession(timeout=ClientTimeout(total=timeout_s)) as session:
-            async with session.post(
-                "https://api.anthropic.com/v1/messages", headers=headers, json=payload
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                return (
-                    "\n".join(
-                        b.get("text", "")
-                        for b in (data.get("content") or [])
-                        if isinstance(b, dict)
-                    ).strip()
-                    or None
-                )
+        async with session.post(
+            "https://api.anthropic.com/v1/messages",
+            headers=headers,
+            json=payload,
+            timeout=ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json(content_type=None)
+            return (
+                "\n".join(
+                    b.get("text", "")
+                    for b in (data.get("content") or [])
+                    if isinstance(b, dict)
+                ).strip()
+                or None
+            )
     except Exception:
         return None
 
 
-def _call_gemini_with_retries(
-    client: genai.Client, prompt: str, temperature: float = 0.65, max_attempts: int = 4
+async def _call_gemini_with_retries(
+    gate: GeminiGate, prompt: str, temperature: float = 0.65, max_attempts: int = 4
 ) -> str:
     last_exc: Exception | None = None
     for model_id in MODEL_CANDIDATES:
@@ -760,7 +856,7 @@ def _call_gemini_with_retries(
                 cfg = types.GenerateContentConfig(
                     response_mime_type="application/json", temperature=temperature
                 )
-                resp = client.models.generate_content(model=model_id, contents=prompt, config=cfg)
+                resp = await gate.generate_content(model=model_id, contents=prompt, config=cfg)
                 text = getattr(resp, "text", "") or ""
                 if text.strip():
                     return text
@@ -771,14 +867,14 @@ def _call_gemini_with_retries(
                     break
                 if not any(code in msg for code in ("503", "429", "500", "UNAVAILABLE", "overloaded")):
                     break
-                time.sleep(min(22.0, (2.2 * (2**attempt)) + random.uniform(0.4, 1.4)))
+                await asyncio.sleep(min(22.0, (2.2 * (2**attempt)) + random.uniform(0.4, 1.4)))
     if last_exc:
         raise last_exc
     return ""
 
 
-async def _verify_image_with_ai_sync(
-    client: genai.Client, stream: io.BytesIO, topic: str, heading: str
+async def _verify_image_with_ai(
+    gate: GeminiGate, stream: io.BytesIO, topic: str, heading: str
 ) -> tuple[int, str]:
     try:
         stream.seek(0)
@@ -789,7 +885,7 @@ async def _verify_image_with_ai_sync(
             f"Topic: {topic}. Slide: {heading}.\n"
             'Return JSON: {"score": 0..10, "reason": "short"}'
         )
-        resp = client.models.generate_content(
+        resp = await gate.generate_content(
             model=VISION_CHECK_MODEL,
             contents=[types.Part.from_bytes(data=raw, mime_type="image/jpeg"), prompt],
             config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
@@ -804,14 +900,14 @@ async def _verify_image_with_ai_sync(
 
 
 async def _repair_photo_query(
-    client: genai.Client, topic: str, heading: str, failed_query: str
+    gate: GeminiGate, session: ClientSession, topic: str, heading: str, failed_query: str
 ) -> str:
     prompt = (
         "Rewrite this presentation photo search query into 2-4 clean English photography words.\n"
         f"Topic: {topic}. Slide: {heading}. Failed: {failed_query}.\n"
         'Return JSON: {"query": "..."}'
     )
-    claude_out = await call_optional_claude(prompt, timeout_s=6.0)
+    claude_out = await call_optional_claude(session, prompt, timeout_s=6.0)
     if claude_out:
         match = re.search(r"\{.*\}", claude_out, flags=re.DOTALL)
         if match:
@@ -822,7 +918,7 @@ async def _repair_photo_query(
             except Exception:
                 pass
     try:
-        raw = await asyncio.to_thread(_call_gemini_with_retries, client, prompt, 0.3, 2)
+        raw = await _call_gemini_with_retries(gate, prompt, 0.3, 2)
         match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
         if match:
             q = _sanitize_query(str(json.loads(match.group(0)).get("query") or ""))
@@ -833,11 +929,13 @@ async def _repair_photo_query(
     return _sanitize_query(topic)
 
 
-def _generate_ai_image_sync(client: genai.Client, query: str, mood: str) -> io.BytesIO | None:
+async def _generate_ai_image(
+    gate: GeminiGate, query: str, mood: str, seen_hashes: set[str]
+) -> tuple[io.BytesIO, str] | None:
     if not ENABLE_AI_IMAGES:
         return None
     try:
-        res = client.models.generate_images(
+        res = await gate.generate_images(
             model=IMAGE_AI_MODEL,
             prompt=(
                 f"Editorial photograph of {query}, {mood or 'natural light'}, "
@@ -849,35 +947,64 @@ def _generate_ai_image_sync(client: genai.Client, query: str, mood: str) -> io.B
         if not imgs:
             return None
         raw = getattr(getattr(imgs[0], "image", None), "image_bytes", None)
-        return _prepare_image_bytes(raw) if raw else None
+        if not raw:
+            return None
+        prepared = await asyncio.to_thread(_prepare_image_bytes, raw)
+        if prepared is None:
+            return None
+        stream, digest = prepared
+        if digest in seen_hashes:
+            return None
+        return stream, digest
     except Exception as exc:
         logger.warning("AI image generation failed: %s", exc)
         return None
 
 
 async def attach_images_council(
-    client: genai.Client,
+    gate: GeminiGate,
     slides_data: list[dict],
     max_slides: int,
     directives: dict,
     topic: str,
     deadline: Deadline,
+    seed_streams: dict[str, io.BytesIO] | None = None,
 ) -> list[dict]:
     if directives.get("no_images"):
         return [dict(s, _image_stream=None) for s in slides_data[:MAX_SLIDES]]
 
     mood = (directives.get("photo_theme") or "").strip()
-    max_photos = max(2, min(8, (max_slides * 2 + 2) // 3))
+    max_photos = max(2, min(12, (max_slides * 2 + 2) // 3))
     sem = asyncio.Semaphore(PHOTO_CONCURRENCY)
+    hash_lock = asyncio.Lock()
+    seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/7.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/10.0"}
 
     enriched = [dict(s, _image_stream=None) for s in slides_data[:MAX_SLIDES]]
+
+    # Переиспользуем уже найденные кадры при ребилде, чтобы не тратить лимиты и время
+    reused_indices: set[int] = set()
+    if seed_streams:
+        for i, item in enumerate(enriched):
+            role = str(item.get("role") or "content").lower()
+            key = f"{role}:{(item.get('heading') or '').strip().lower()}"
+            stream = seed_streams.get(key)
+            if stream is not None and hasattr(stream, "getbuffer") and stream.getbuffer().nbytes > 0:
+                stream.seek(0)
+                prepared = await asyncio.to_thread(_prepare_image_bytes, stream.read())
+                if prepared is not None:
+                    prep_stream, digest = prepared
+                    if digest not in seen_hashes:
+                        seen_hashes.add(digest)
+                        item["_image_stream"] = prep_stream
+                        reused_indices.add(i)
+
     candidates_idx = [
         i
         for i, item in enumerate(enriched)
-        if str(item.get("role") or "content").lower() != "facts"
-    ][:max_photos]
+        if i not in reused_indices and str(item.get("role") or "content").lower() != "facts"
+    ][: max(0, max_photos - len(reused_indices))]
 
     fetchers = (
         _fetch_pexels_image,
@@ -897,7 +1024,7 @@ async def attach_images_council(
         if mood:
             queries.insert(0, _sanitize_query(f"{mood} {base_q}"))
 
-        best_stream: io.BytesIO | None = None
+        best_candidate: tuple[io.BytesIO, str] | None = None
         best_score = -1
 
         async with sem:
@@ -905,63 +1032,71 @@ async def attach_images_council(
                 if round_idx < len(queries):
                     q = queries[round_idx]
                 elif deadline.has_time(24.0):
-                    q = await _repair_photo_query(client, topic, heading, base_q)
+                    q = await _repair_photo_query(gate, session, topic, heading, base_q)
                 else:
                     break
                 if not q or not deadline.has_time(14.0):
                     break
 
+                async with hash_lock:
+                    snapshot_hashes = set(seen_hashes)
+
                 for fetcher in fetchers:
                     try:
-                        stream = await asyncio.wait_for(fetcher(session, q), timeout=8.0)
+                        candidate = await asyncio.wait_for(
+                            fetcher(session, q, snapshot_hashes), timeout=8.0
+                        )
                     except Exception:
-                        stream = None
-                    if stream is None:
+                        candidate = None
+                    if candidate is None:
                         continue
+                    stream, digest = candidate
                     try:
                         score, _ = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                _verify_image_with_ai_sync, client, stream, topic, heading
-                            ),
-                            timeout=10.0,
+                            _verify_image_with_ai(gate, stream, topic, heading),
+                            timeout=12.0,
                         )
                     except Exception:
                         score = 6
                     if score > best_score:
                         best_score = score
-                        best_stream = stream
+                        best_candidate = (stream, digest)
                     if score >= MIN_PHOTO_SCORE:
                         break
                 if best_score >= MIN_PHOTO_SCORE:
                     break
 
             if (
-                (best_stream is None or best_score < MIN_PHOTO_SCORE)
+                (best_candidate is None or best_score < MIN_PHOTO_SCORE)
                 and ENABLE_AI_IMAGES
                 and deadline.has_time(16.0)
             ):
-                ai_stream = await asyncio.to_thread(
-                    _generate_ai_image_sync, client, base_q or topic, mood
-                )
-                if ai_stream is not None:
+                async with hash_lock:
+                    snapshot_hashes = set(seen_hashes)
+                ai_candidate = await _generate_ai_image(gate, base_q or topic, mood, snapshot_hashes)
+                if ai_candidate is not None:
+                    stream, digest = ai_candidate
                     try:
                         score, _ = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                _verify_image_with_ai_sync, client, ai_stream, topic, heading
-                            ),
-                            timeout=10.0,
+                            _verify_image_with_ai(gate, stream, topic, heading),
+                            timeout=12.0,
                         )
                     except Exception:
                         score = 7
                     if score >= best_score:
                         best_score = score
-                        best_stream = ai_stream
+                        best_candidate = (stream, digest)
 
-        if best_stream is not None and best_score >= 6:
-            item["_image_stream"] = best_stream
+        if best_candidate is not None and best_score >= 6:
+            stream, digest = best_candidate
+            async with hash_lock:
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
+                    item["_image_stream"] = stream
 
-    async with ClientSession(timeout=timeout, headers=headers) as session:
-        await asyncio.gather(*(process_slide(session, i) for i in candidates_idx))
+    if candidates_idx:
+        async with ClientSession(timeout=timeout, headers=headers) as session:
+            await asyncio.gather(*(process_slide(session, i) for i in candidates_idx))
 
     return enriched
 
@@ -973,7 +1108,8 @@ def _clean_text_line(text: str) -> str:
 def _normalize_strict_order(
     slides: list[dict], lang_meta: dict[str, str], target_count: int
 ) -> list[dict]:
-    content_needed = max(0, target_count - 1 - 3)
+    clamped = clamp_slides(target_count)
+    content_needed = max(0, clamped - 1 - 3)
     intro = facts = conclusion = None
     body: list[dict] = []
     for item in slides:
@@ -1028,13 +1164,21 @@ def _normalize_strict_order(
         "fact": "",
         "image_query": "",
     }
-    return ([intro] + body[:content_needed] + [facts, conclusion])[: max(1, target_count - 1)]
+
+    if clamped <= 2:
+        return [intro]
+    if clamped == 3:
+        return [intro, conclusion]
+    if clamped == 4:
+        return [intro, facts, conclusion]
+    return ([intro] + body[:content_needed] + [facts, conclusion])[: max(1, clamped - 1)]
 
 
 def build_emergency_deck(
     topic: str, slide_count: int, lang_meta: dict[str, str]
 ) -> tuple[str, str, list[dict], str]:
-    content_needed = max(0, slide_count - 1 - 3)
+    clamped = clamp_slides(slide_count)
+    content_needed = max(0, clamped - 1 - 3)
     slides = [
         {
             "role": "intro",
@@ -1079,15 +1223,16 @@ def build_emergency_deck(
     return (
         f"{topic}: {lang_meta['default_title']}",
         lang_meta["default_subtitle"],
-        _normalize_strict_order(slides, lang_meta, slide_count),
+        _normalize_strict_order(slides, lang_meta, clamped),
         topic,
     )
 
 
 def verify_deck_strict(title: str, slides: list[dict], expected_count: int) -> list[str]:
     issues: list[str] = []
-    if len(slides) + 1 != expected_count:
-        issues.append(f"slide_count:{len(slides) + 1}!={expected_count}")
+    expected_body = expected_body_slides_count(expected_count)
+    if len(slides) != expected_body:
+        issues.append(f"body_slide_count:{len(slides)}!={expected_body}")
     if not _clean_text_line(title):
         issues.append("empty_title")
     for idx, s in enumerate(slides, start=1):
@@ -1106,8 +1251,9 @@ def verify_pptx_bytes(pptx_bytes: bytes, expected_count: int) -> list[str]:
         prs = Presentation(io.BytesIO(pptx_bytes))
     except Exception as exc:
         return [f"pptx_corrupt:{exc}"]
-    if len(prs.slides) != expected_count:
-        return [f"pptx_slide_count:{len(prs.slides)}!={expected_count}"]
+    expected_total = 1 + expected_body_slides_count(expected_count)
+    if len(prs.slides) != expected_total:
+        return [f"pptx_slide_count:{len(prs.slides)}!={expected_total}"]
     return []
 
 
@@ -1154,8 +1300,9 @@ def build_pptx(
     sp.font.size = Pt(22)
     sp.font.color.rgb = palette["title_sub"]
 
-    max_bullets = 3 if verbosity == "compact" else (6 if verbosity == "detailed" else 4)
-    bullet_pt = Pt(21 if verbosity == "compact" else (17 if verbosity == "detailed" else 19))
+    max_bullets = 4 if verbosity == "compact" else (8 if verbosity == "detailed" else 5)
+    bullet_pt = Pt(20 if verbosity == "compact" else (15 if verbosity == "detailed" else 18))
+    bullet_limit = 420 if verbosity == "detailed" else 280
 
     for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
         slide_pal = (
@@ -1195,9 +1342,11 @@ def build_pptx(
         tp.font.color.rgb = slide_pal["text_fg"]
 
         clean_bullets = (
-            [b[:280] for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or [])) if b][
-                :max_bullets
-            ]
+            [
+                b[:bullet_limit]
+                for b in (_clean_text_line(str(x)) for x in (item.get("bullets") or []))
+                if b
+            ][:max_bullets]
             or [lang_meta["default_bullet"]]
         )
         text_width = Inches(6.55) if img_stream is not None else Inches(11.8)
@@ -1223,9 +1372,9 @@ def build_pptx(
         for b_idx, bullet in enumerate(clean_bullets):
             bp = b_tf.paragraphs[0] if b_idx == 0 else b_tf.add_paragraph()
             bp.text = f"▪ {bullet}"
-            bp.font.size = bullet_pt if img_stream is None else Pt(max(16, int(bullet_pt.pt) - 1))
+            bp.font.size = bullet_pt if img_stream is None else Pt(max(14, int(bullet_pt.pt) - 1))
             bp.font.color.rgb = slide_pal["text_fg"]
-            bp.space_after = Pt(10)
+            bp.space_after = Pt(8 if verbosity == "detailed" else 10)
 
         if fact:
             f_card = slide.shapes.add_shape(1, Inches(0.7), Inches(6.28), text_width, Inches(0.78))
@@ -1288,7 +1437,7 @@ def _parse_deck_json(raw_text: str, fallback_topic: str) -> tuple[str, str, list
 
 
 async def generate_deck(
-    client: genai.Client,
+    gate: GeminiGate,
     topic: str,
     slide_count: int,
     lang_meta: dict[str, str],
@@ -1296,15 +1445,16 @@ async def generate_deck(
     directives: dict,
 ) -> tuple[str, str, list[dict], str]:
     content_slides = max(0, slide_count - 4)
+    bullets_hint = "5-7 detailed points" if directives["verbosity"] == "detailed" else "3-5 concise points"
     prompt = (
         f"Create a presentation JSON for topic «{topic}» {lang_meta['prompt_lang']}. "
-        f"Verbosity: {directives['verbosity']}. Details: {details or 'none'}. "
+        f"Verbosity: {directives['verbosity']} ({bullets_hint}). Details: {details or 'none'}. "
         f"Strict order: 1 intro ('{lang_meta['intro_heading']}'), {content_slides} content, "
         f"1 facts ('{lang_meta['facts_heading']}'), 1 conclusion ('{lang_meta['conclusion_heading']}'). "
         'Return ONLY JSON: {"title":"...","subtitle":"...","slides":[{"role":"intro","heading":"...","lead":"...","bullets":["..."],"fact":"...","image_query":"short english photo query"}]}'
     )
     try:
-        raw = await asyncio.to_thread(_call_gemini_with_retries, client, prompt, 0.65, 4)
+        raw = await _call_gemini_with_retries(gate, prompt, 0.65, 4)
         title, subtitle, raw_slides = _parse_deck_json(raw, topic)
         return title, subtitle, _normalize_strict_order(raw_slides, lang_meta, slide_count), topic
     except Exception as exc:
@@ -1324,21 +1474,36 @@ async def start_http_server() -> web.AppRunner:
     return runner
 
 
+async def _try_acquire_build(uid: int) -> bool:
+    async with build_state_lock:
+        if uid in active_builds:
+            return False
+        active_builds.add(uid)
+        return True
+
+
+async def _release_build(uid: int) -> None:
+    async with build_state_lock:
+        active_builds.discard(uid)
+
+
 async def main() -> None:
     bot_token = require_env("BOT_TOKEN")
     gemini_api_key = require_env("GEMINI_API_KEY")
     runner = await start_http_server()
     bot = Bot(token=bot_token)
     dp = Dispatcher()
-    client = genai.Client(api_key=gemini_api_key)
+    gate = GeminiGate(genai.Client(api_key=gemini_api_key), concurrency=GEMINI_CONCURRENCY)
 
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
-        awaiting_input.pop(uid, None)
+        async with settings_locks[uid]:
+            awaiting_input.pop(uid, None)
+            kb = build_controls_keyboard(uid)
         await message.answer(
             "Готов к сборке презентаций. Выбери параметры или отправь тему.",
-            reply_markup=build_controls_keyboard(uid),
+            reply_markup=kb,
         )
 
     @dp.message(Command("slides"))
@@ -1346,12 +1511,14 @@ async def main() -> None:
         uid = message.from_user.id if message.from_user else 0
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) == 2 and parts[1].strip().isdigit():
-            user_slide_counts[uid] = clamp_slides(int(parts[1].strip()))
-            await message.answer(
-                f"Слайдов: {user_slide_counts[uid]}", reply_markup=build_controls_keyboard(uid)
-            )
+            async with settings_locks[uid]:
+                user_slide_counts[uid] = clamp_slides(int(parts[1].strip()))
+                count = user_slide_counts[uid]
+                kb = build_controls_keyboard(uid)
+            await message.answer(f"Слайдов: {count}", reply_markup=kb)
             return
-        awaiting_input[uid] = "slides"
+        async with settings_locks[uid]:
+            awaiting_input[uid] = "slides"
         await message.answer(f"Число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):")
 
     @dp.message(Command("lang"))
@@ -1360,14 +1527,17 @@ async def main() -> None:
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) == 2:
             val = parts[1].strip()
-            if val.lower() in LANG_META:
-                user_languages[uid] = val.lower()
-                user_custom_languages.pop(uid, None)
-            else:
-                user_custom_languages[uid] = val[:50]
-            await message.answer("Язык обновлён.", reply_markup=build_controls_keyboard(uid))
+            async with settings_locks[uid]:
+                if val.lower() in LANG_META:
+                    user_languages[uid] = val.lower()
+                    user_custom_languages.pop(uid, None)
+                else:
+                    user_custom_languages[uid] = val[:50]
+                kb = build_controls_keyboard(uid)
+            await message.answer("Язык обновлён.", reply_markup=kb)
             return
-        awaiting_input[uid] = "lang"
+        async with settings_locks[uid]:
+            awaiting_input[uid] = "lang"
         await message.answer("Напиши язык:")
 
     @dp.message(Command("details"))
@@ -1376,67 +1546,76 @@ async def main() -> None:
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) == 2:
             val = parts[1].strip()
-            if val.lower() in ("clear", "reset", "сброс"):
-                user_details.pop(uid, None)
-            else:
-                user_details[uid] = val[:700]
-            await message.answer("Детали обновлены.", reply_markup=build_controls_keyboard(uid))
+            async with settings_locks[uid]:
+                if val.lower() in ("clear", "reset", "сброс"):
+                    user_details.pop(uid, None)
+                else:
+                    user_details[uid] = val[:700]
+                kb = build_controls_keyboard(uid)
+            await message.answer("Детали обновлены.", reply_markup=kb)
             return
-        awaiting_input[uid] = "details"
+        async with settings_locks[uid]:
+            awaiting_input[uid] = "details"
         await message.answer("Напиши детали:")
 
     @dp.callback_query(F.data.startswith("slides:"))
     async def on_slides_cb(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         val = (callback.data or "").split(":", 1)[-1]
-        if val == "custom":
-            awaiting_input[uid] = "slides"
-            if callback.message:
-                await callback.message.answer(f"Число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):")
-        elif val.isdigit():
-            user_slide_counts[uid] = clamp_slides(int(val))
-            if callback.message:
-                try:
-                    await callback.message.edit_reply_markup(
-                        reply_markup=build_controls_keyboard(uid)
-                    )
-                except TelegramBadRequest:
-                    pass
+        async with settings_locks[uid]:
+            if val == "custom":
+                awaiting_input[uid] = "slides"
+                kb = None
+            elif val.isdigit():
+                user_slide_counts[uid] = clamp_slides(int(val))
+                kb = build_controls_keyboard(uid)
+            else:
+                kb = None
+        if val == "custom" and callback.message:
+            await callback.message.answer(f"Число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):")
+        elif kb is not None and callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=kb)
+            except TelegramBadRequest:
+                pass
         await callback.answer()
 
     @dp.callback_query(F.data.startswith("lang:"))
     async def on_lang_cb(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         val = (callback.data or "").split(":", 1)[-1]
-        if val == "custom":
-            awaiting_input[uid] = "lang"
-            if callback.message:
-                await callback.message.answer("Напиши язык:")
-        elif val in LANG_META:
-            user_languages[uid] = val
-            user_custom_languages.pop(uid, None)
-            if callback.message:
-                try:
-                    await callback.message.edit_reply_markup(
-                        reply_markup=build_controls_keyboard(uid)
-                    )
-                except TelegramBadRequest:
-                    pass
+        kb = None
+        async with settings_locks[uid]:
+            if val == "custom":
+                awaiting_input[uid] = "lang"
+            elif val in LANG_META:
+                user_languages[uid] = val
+                user_custom_languages.pop(uid, None)
+                kb = build_controls_keyboard(uid)
+        if val == "custom" and callback.message:
+            await callback.message.answer("Напиши язык:")
+        elif kb is not None and callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=kb)
+            except TelegramBadRequest:
+                pass
         await callback.answer()
 
     @dp.callback_query(F.data.startswith("details:"))
     async def on_details_cb(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         act = (callback.data or "").split(":", 1)[-1]
-        if act == "clear":
-            user_details.pop(uid, None)
-        else:
-            awaiting_input[uid] = "details"
-            if callback.message:
-                await callback.message.answer("Напиши детали:")
+        async with settings_locks[uid]:
+            if act == "clear":
+                user_details.pop(uid, None)
+            else:
+                awaiting_input[uid] = "details"
+            kb = build_controls_keyboard(uid)
+        if act != "clear" and callback.message:
+            await callback.message.answer("Напиши детали:")
         if callback.message:
             try:
-                await callback.message.edit_reply_markup(reply_markup=build_controls_keyboard(uid))
+                await callback.message.edit_reply_markup(reply_markup=kb)
             except TelegramBadRequest:
                 pass
         await callback.answer()
@@ -1447,43 +1626,69 @@ async def main() -> None:
         if not raw_text or raw_text.startswith("/"):
             return
         uid = message.from_user.id if message.from_user else 0
-        mode = awaiting_input.pop(uid, None)
-        if mode == "slides":
-            digits = re.findall(r"\d+", raw_text)
-            if digits:
-                user_slide_counts[uid] = clamp_slides(int(digits[0]))
-            await message.answer(
-                f"Слайдов: {user_slide_counts.get(uid, DEFAULT_SLIDES)}",
-                reply_markup=build_controls_keyboard(uid),
-            )
-            return
-        if mode == "lang":
-            if raw_text.lower() in LANG_META:
-                user_languages[uid] = raw_text.lower()
-                user_custom_languages.pop(uid, None)
-            else:
-                user_custom_languages[uid] = raw_text[:50]
-            await message.answer("Язык сохранён.", reply_markup=build_controls_keyboard(uid))
-            return
-        if mode == "details":
-            user_details[uid] = raw_text[:700]
-            await message.answer("Детали сохранены.", reply_markup=build_controls_keyboard(uid))
+
+        async with settings_locks[uid]:
+            mode = awaiting_input.pop(uid, None)
+            if mode == "slides":
+                digits = re.findall(r"\d+", raw_text)
+                if digits:
+                    user_slide_counts[uid] = clamp_slides(int(digits[0]))
+                count = user_slide_counts.get(uid, DEFAULT_SLIDES)
+                kb = build_controls_keyboard(uid)
+                await message.answer(f"Слайдов: {count}", reply_markup=kb)
+                return
+            if mode == "lang":
+                if raw_text.lower() in LANG_META:
+                    user_languages[uid] = raw_text.lower()
+                    user_custom_languages.pop(uid, None)
+                else:
+                    user_custom_languages[uid] = raw_text[:50]
+                kb = build_controls_keyboard(uid)
+                await message.answer("Язык сохранён.", reply_markup=kb)
+                return
+            if mode == "details":
+                user_details[uid] = raw_text[:700]
+                kb = build_controls_keyboard(uid)
+                await message.answer("Детали сохранены.", reply_markup=kb)
+                return
+
+            topic, slide_count, lang_meta, details = parse_topic_count_lang_details(raw_text, uid)
+
+        if not await _try_acquire_build(uid):
+            await message.answer("Уже собираю твою презентацию. Дождись завершения текущей.")
             return
 
-        deadline = Deadline(started_at=time.monotonic(), budget_s=DECK_BUDGET_SECONDS)
-        topic, slide_count, lang_meta, details = parse_topic_count_lang_details(raw_text, uid)
-        directives = parse_details_directives(details)
+        budget_s = calc_deck_budget(slide_count, details)
+        deadline = Deadline(started_at=time.monotonic(), budget_s=budget_s)
         wait_msg = await message.answer(
-            f"Собираю презентацию (~до {int(DECK_BUDGET_SECONDS)}с): {topic} "
+            f"Собираю презентацию (лимит до {int(budget_s)}с): {topic} "
             f"({slide_count} {lang_meta['slides_word']})..."
         )
 
+        stop_heartbeat = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            while not stop_heartbeat.is_set():
+                try:
+                    await bot.send_chat_action(message.chat.id, "upload_document")
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(stop_heartbeat.wait(), timeout=6.0)
+                except asyncio.TimeoutError:
+                    pass
+
+        hb_task = asyncio.create_task(_heartbeat())
         try:
             title, subtitle, slides, en_topic = await generate_deck(
-                client, topic[:500], slide_count, lang_meta, details, directives
+                gate, topic[:500], slide_count, lang_meta, details, directives
+            ) if False else (None, None, None, None)
+            directives = parse_details_directives(details)
+            title, subtitle, slides, en_topic = await generate_deck(
+                gate, topic[:500], slide_count, lang_meta, details, directives
             )
             enriched = await attach_images_council(
-                client, slides, slide_count, directives, en_topic, deadline
+                gate, slides, slide_count, directives, en_topic, deadline
             )
             pptx_bytes = await asyncio.to_thread(
                 build_pptx, title, subtitle, enriched, lang_meta, directives
@@ -1493,17 +1698,53 @@ async def main() -> None:
             )
             if issues:
                 logger.warning("Deck issues after build: %s", issues)
+                seed_streams: dict[str, io.BytesIO] = {}
+                for s in enriched:
+                    st = s.get("_image_stream")
+                    if st is not None:
+                        role = str(s.get("role") or "content").lower()
+                        key = f"{role}:{(s.get('heading') or '').strip().lower()}"
+                        seed_streams[key] = st
+                title, subtitle, slides, en_topic = build_emergency_deck(
+                    topic[:500], slide_count, lang_meta
+                )
+                enriched = await attach_images_council(
+                    gate,
+                    slides,
+                    slide_count,
+                    directives,
+                    en_topic,
+                    deadline,
+                    seed_streams=seed_streams,
+                )
+                pptx_bytes = await asyncio.to_thread(
+                    build_pptx, title, subtitle, enriched, lang_meta, directives
+                )
+                issues = verify_deck_strict(title, enriched, slide_count) + verify_pptx_bytes(
+                    pptx_bytes, slide_count
+                )
+                if issues:
+                    logger.error("Deck issues persisted after rebuild: %s", issues)
+
             img_attached = sum(1 for s in enriched if s.get("_image_stream") is not None)
             caption = f"{title} ({len(enriched) + 1} {lang_meta['slides_word']})"
             if not directives.get("no_images") and img_attached == 0:
                 caption += " · фото временно не найдены"
+            elif img_attached > 0:
+                caption += f" · фото: {img_attached}"
             doc = BufferedInputFile(pptx_bytes, filename=f"{transliterate_filename(title)}.pptx")
             await message.answer_document(doc, caption=caption)
         finally:
+            stop_heartbeat.set()
+            try:
+                await hb_task
+            except Exception:
+                pass
             try:
                 await wait_msg.delete()
             except TelegramBadRequest:
                 pass
+            await _release_build(uid)
 
     try:
         await bot.delete_webhook(drop_pending_updates=False)
