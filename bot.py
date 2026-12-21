@@ -6,6 +6,7 @@
   PIXABAY_API_KEY  - ключ Pixabay для фото (желательно)
   PEXELS_API_KEY   - ключ Pexels (необязательно)
   GEMINI_MODEL     - основная модель (необязательно)
+  GROQ_API_KEY, MISTRAL_API_KEY, OPENROUTER_API_KEY - запасные ИИ (необязательно)
 """
 
 from __future__ import annotations
@@ -56,15 +57,17 @@ log = logging.getLogger("pptx-bot")
 
 MODELS = list(dict.fromkeys(m for m in (
     (os.getenv("GEMINI_MODEL") or "").strip(),
-    "gemini-3.5-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ) if m))
 PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "8"
+VERSION = "11"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -262,12 +265,82 @@ def parse_json(raw: str) -> dict:
     return json.loads(raw[start:end + 1])
 
 
+# Запасные ИИ других компаний: работают, только если задан их ключ
+BACKUPS = (
+    ("GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions",
+     ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")),
+    ("MISTRAL_API_KEY", "https://api.mistral.ai/v1/chat/completions",
+     ("mistral-small-latest",)),
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/chat/completions",
+     ("openrouter/free",)),
+)
+
+
+async def ask_backup(prompt: str) -> dict | None:
+    """Пробует запасные ИИ по очереди. None, если никто не ответил."""
+    system = ("Answer with one JSON object only, matching this JSON schema: "
+              + json.dumps(DeckModel.model_json_schema()))
+    async with ClientSession(timeout=ClientTimeout(total=90)) as session:
+        for env, url, models in BACKUPS:
+            key = (os.getenv(env) or "").strip()
+            if not key:
+                continue
+            for model in models:
+                body = {"model": model, "response_format": {"type": "json_object"},
+                        "messages": [{"role": "system", "content": system},
+                                     {"role": "user", "content": prompt}]}
+                if "groq.com" in url:
+                    body["max_tokens"] = 6000  # у Groq маленький лимит токенов в минуту
+                    if "gpt-oss" in model:
+                        body["reasoning_effort"] = "low"
+                try:
+                    async with session.post(url, json=body,
+                                            headers={"Authorization": f"Bearer {key}"}) as r:
+                        if r.status != 200:
+                            log.warning("%s ответил %s: %s", model, r.status, (await r.text())[:300])
+                            continue
+                        data = await r.json(content_type=None)
+                    result = parse_json(data["choices"][0]["message"]["content"] or "")
+                    if normalize_slides(result):
+                        log.info("Ответила запасная модель %s", model)
+                        return result
+                except Exception as exc:
+                    log.warning("Запасная модель %s: %s", model, type(exc).__name__)
+    return None
+
+
 class Gemini:
     def __init__(self, api_key: str) -> None:
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
         self.sem = asyncio.Semaphore(2)
 
+    async def discover(self) -> None:
+        """Добавляет доступные модели в КОНЕЦ списка: запас, если старые отключат."""
+        skip = ("image", "tts", "audio", "live", "embedding", "preview", "omni", "robotics", "computer")
+        try:
+            found = []
+            async for m in await self.client.aio.models.list():
+                name = (m.name or "").removeprefix("models/")
+                if (name.startswith("gemini-") and "generateContent" in (m.supported_actions or [])
+                        and not any(w in name for w in skip) and name not in MODELS):
+                    found.append(name)
+            # сначала лёгкие flash: у них обычно есть бесплатный лимит
+            found.sort(key=lambda n: "flash" not in n)
+            MODELS.extend(found[:6])
+            log.info("Модели по порядку: %s", ", ".join(MODELS))
+        except Exception as exc:
+            log.warning("Не удалось получить список моделей: %s", type(exc).__name__)
+
     async def ask(self, prompt: str) -> dict:
+        try:
+            return await self.ask_gemini(prompt)
+        except UserError:
+            result = await ask_backup(prompt)
+            if result is None:
+                raise
+            return result
+
+    async def ask_gemini(self, prompt: str) -> dict:
         config = types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=DeckModel,
@@ -285,9 +358,9 @@ class Gemini:
                     text = str(exc)
                     log.warning("Gemini %s, попытка %d: %s", model, attempt + 1, text[:300])
                     errors.append(text)
-                    if "API_KEY_INVALID" in text or "API key not valid" in text or "PERMISSION_DENIED" in text:
+                    if "API_KEY_INVALID" in text or "API key not valid" in text:
                         raise UserError("Ключ Gemini не работает. Проверь GEMINI_API_KEY.") from exc
-                    if "404" in text or "429" in text:
+                    if "403" in text or "404" in text or "429" in text:
                         break  # сразу следующая модель
                     await asyncio.sleep(2 * (attempt + 1))
         joined = " ".join(errors)
@@ -1325,7 +1398,9 @@ async def main() -> None:
     runner = await start_web_server()
     pinger = asyncio.create_task(keep_awake())
     bot = Bot(os.environ["BOT_TOKEN"].strip())
-    dp = build_dispatcher(Gemini(os.environ["GEMINI_API_KEY"].strip()), Store(SETTINGS_FILE))
+    gemini = Gemini(os.environ["GEMINI_API_KEY"].strip())
+    await gemini.discover()
+    dp = build_dispatcher(gemini, Store(SETTINGS_FILE))
     try:
         while True:
             try:
