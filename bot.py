@@ -38,14 +38,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pptx-bot")
 
-# --- Конфигурация моделей и бюджетов ---
-MODEL_NAME = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
-_FALLBACK_RAW = (os.getenv("GEMINI_FALLBACK_MODELS") or "gemini-2.5-flash-lite").strip()
+# --- Актуальные модели Gemini (с поддержкой переопределения через env) ---
+MODEL_NAME = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+_FALLBACK_RAW = (
+    os.getenv("GEMINI_FALLBACK_MODELS") or "gemini-3.5-flash,gemini-3.8-flash"
+).strip()
 MODEL_CANDIDATES = list(
     dict.fromkeys([m.strip() for m in [MODEL_NAME, *_FALLBACK_RAW.split(",")] if m.strip()])
 )
-VISION_CHECK_MODEL = (os.getenv("GEMINI_VISION_MODEL") or MODEL_CANDIDATES[0]).strip()
-IMAGE_AI_MODEL = (os.getenv("GEMINI_IMAGE_MODEL") or "imagen-3.0-generate-002").strip()
+VISION_CHECK_MODEL = (os.getenv("GEMINI_VISION_MODEL") or "gemini-3.5-flash").strip()
+IMAGE_AI_MODEL = (os.getenv("GEMINI_IMAGE_MODEL") or "gemini-2.5-flash-image").strip()
 ENABLE_AI_IMAGES = (os.getenv("ENABLE_AI_IMAGES") or "0").strip().lower() in (
     "1",
     "true",
@@ -62,6 +64,7 @@ DECK_BUDGET_BASE_SECONDS = float(os.getenv("DECK_BUDGET_BASE_SECONDS") or "120")
 DECK_BUDGET_MAX_SECONDS = float(os.getenv("DECK_BUDGET_MAX_SECONDS") or "300")
 PHOTO_CONCURRENCY = 2
 GEMINI_CONCURRENCY = 2
+MAX_DECK_RUNS = 3
 
 DEFAULT_SLIDES = 6
 DEFAULT_LANG = "ru"
@@ -351,11 +354,42 @@ class Deadline:
 
 
 class GeminiGate:
-    """Единый контроллер параллелизма для Gemini API (защита от 429/503 и гонок)."""
+    """Единый контроллер параллелизма и автопроверки моделей Gemini API."""
 
     def __init__(self, client: genai.Client, concurrency: int = GEMINI_CONCURRENCY) -> None:
         self.client = client
         self._sem = asyncio.Semaphore(max(1, concurrency))
+        self.models: list[str] = list(MODEL_CANDIDATES)
+        self.vision_model: str = VISION_CHECK_MODEL
+        self.image_model: str = IMAGE_AI_MODEL
+        self._dead_models: set[str] = set()
+
+    async def probe_models(self) -> None:
+        try:
+            listed = await asyncio.to_thread(self.client.models.list)
+            available: set[str] = set()
+            for m in listed or []:
+                name = str(getattr(m, "name", "") or "")
+                short = name.split("/")[-1].strip()
+                if short:
+                    available.add(short)
+            if not available:
+                return
+            probed = [m for m in self.models if m in available]
+            if probed:
+                self.models = probed
+            if self.vision_model not in available and probed:
+                self.vision_model = probed[0]
+            logger.info("Active Gemini models: %s | vision: %s", self.models, self.vision_model)
+        except Exception as exc:
+            logger.warning("Model probe skipped: %s", exc)
+
+    def active_models(self) -> list[str]:
+        alive = [m for m in self.models if m not in self._dead_models]
+        return alive or list(self.models)
+
+    def mark_dead(self, model_id: str) -> None:
+        self._dead_models.add(model_id)
 
     async def generate_content(
         self, model: str, contents: list | str, config: types.GenerateContentConfig
@@ -368,16 +402,31 @@ class GeminiGate:
                 config=config,
             )
 
-    async def generate_images(
-        self, model: str, prompt: str, config: types.GenerateImagesConfig
-    ) -> object:
+    async def generate_image_bytes(self, prompt: str) -> bytes | None:
+        if not ENABLE_AI_IMAGES:
+            return None
         async with self._sem:
-            return await asyncio.to_thread(
-                self.client.models.generate_images,
-                model=model,
-                prompt=prompt,
-                config=config,
-            )
+            try:
+                resp = await asyncio.to_thread(
+                    self.client.models.generate_content,
+                    model=self.image_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio="16:9"),
+                    ),
+                )
+                candidates = getattr(resp, "candidates", None) or []
+                for cand in candidates:
+                    content = getattr(cand, "content", None)
+                    for part in getattr(content, "parts", None) or []:
+                        inline = getattr(part, "inline_data", None)
+                        data = getattr(inline, "data", None)
+                        if isinstance(data, (bytes, bytearray)) and len(data) > 0:
+                            return bytes(data)
+            except Exception as exc:
+                logger.warning("AI image generation failed (%s): %s", self.image_model, exc)
+            return None
 
 
 def expected_body_slides_count(slide_count: int) -> int:
@@ -502,15 +551,7 @@ def parse_details_directives(details: str) -> dict:
     rainbow_bg = any(k in d for k in ("разноцвет", "rainbow", "разные фон", "разный фон"))
     include_thanks = any(k in d for k in ("спасибо", "внимание", "danke", "thank", "дякую", "увагу"))
     require_quiz = any(
-        k in d
-        for k in (
-            "контрольн",
-            "вопрос",
-            "запитан",
-            "тест",
-            "quiz",
-            "questions",
-        )
+        k in d for k in ("контрольн", "вопрос", "запитан", "тест", "quiz", "questions")
     )
     illustrated_bg = any(
         k in d
@@ -870,10 +911,10 @@ async def call_optional_claude(
 
 
 async def _call_gemini_with_retries(
-    gate: GeminiGate, prompt: str, temperature: float = 0.65, max_attempts: int = 4
+    gate: GeminiGate, prompt: str, temperature: float = 0.65, max_attempts: int = 3
 ) -> str:
     last_exc: Exception | None = None
-    for model_id in MODEL_CANDIDATES:
+    for model_id in gate.active_models():
         for attempt in range(max_attempts):
             try:
                 cfg = types.GenerateContentConfig(
@@ -886,11 +927,12 @@ async def _call_gemini_with_retries(
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
-                if "404" in msg or "NOT_FOUND" in msg:
+                if "404" in msg or "NOT_FOUND" in msg or "no longer available" in msg:
+                    gate.mark_dead(model_id)
                     break
                 if not any(code in msg for code in ("503", "429", "500", "UNAVAILABLE", "overloaded")):
                     break
-                await asyncio.sleep(min(22.0, (2.2 * (2**attempt)) + random.uniform(0.4, 1.4)))
+                await asyncio.sleep(min(18.0, (2.0 * (2**attempt)) + random.uniform(0.3, 1.2)))
     if last_exc:
         raise last_exc
     return ""
@@ -909,7 +951,7 @@ async def _verify_image_with_ai(
             'Return JSON: {"score": 0..10, "reason": "short"}'
         )
         resp = await gate.generate_content(
-            model=VISION_CHECK_MODEL,
+            model=gate.vision_model,
             contents=[types.Part.from_bytes(data=raw, mime_type="image/jpeg"), prompt],
             config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
         )
@@ -955,33 +997,20 @@ async def _repair_photo_query(
 async def _generate_ai_image(
     gate: GeminiGate, query: str, mood: str, seen_hashes: set[str]
 ) -> tuple[io.BytesIO, str] | None:
-    if not ENABLE_AI_IMAGES:
+    prompt = (
+        f"Editorial photograph of {query}, {mood or 'natural light'}, "
+        "sharp, no text, no watermark, no border"
+    )
+    raw = await gate.generate_image_bytes(prompt)
+    if not raw:
         return None
-    try:
-        res = await gate.generate_images(
-            model=IMAGE_AI_MODEL,
-            prompt=(
-                f"Editorial photograph of {query}, {mood or 'natural light'}, "
-                "sharp, no text, no watermark, no border"
-            ),
-            config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9"),
-        )
-        imgs = getattr(res, "generated_images", None) or []
-        if not imgs:
-            return None
-        raw = getattr(getattr(imgs[0], "image", None), "image_bytes", None)
-        if not raw:
-            return None
-        prepared = await asyncio.to_thread(_prepare_image_bytes, raw)
-        if prepared is None:
-            return None
-        stream, digest = prepared
-        if digest in seen_hashes:
-            return None
-        return stream, digest
-    except Exception as exc:
-        logger.warning("AI image generation failed: %s", exc)
+    prepared = await asyncio.to_thread(_prepare_image_bytes, raw)
+    if prepared is None:
         return None
+    stream, digest = prepared
+    if digest in seen_hashes:
+        return None
+    return stream, digest
 
 
 async def attach_images_council(
@@ -1002,7 +1031,7 @@ async def attach_images_council(
     hash_lock = asyncio.Lock()
     seen_hashes: set[str] = set()
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/11.0"}
+    headers = {"User-Agent": "pptx-telegram-bot/12.0"}
 
     enriched = [dict(s, _image_stream=None) for s in slides_data[:MAX_SLIDES]]
 
@@ -1202,12 +1231,51 @@ def _check_language_match(text: str, lang_meta: dict[str, str]) -> bool:
     if not sample:
         return True
     if iso == "uk":
-        # Если в тексте явно преобладает русский (есть «ы/э/ъ» и нет «і/ї/є»), помечаем как несовпадение
         has_uk = bool(re.search(r"[іїєґІЇЄҐ]", sample))
         has_ru_only = bool(re.search(r"[ыэъЫЭЪ]", sample))
         if has_ru_only and not has_uk:
             return False
     return True
+
+
+async def ai_audit_deck(
+    gate: GeminiGate,
+    topic: str,
+    title: str,
+    subtitle: str,
+    slides: list[dict],
+    lang_meta: dict[str, str],
+    details: str,
+    directives: dict,
+) -> list[str]:
+    """Отдельный ИИ-ревизор качества готовой презентации."""
+    compact_slides = [
+        {
+            "role": s.get("role"),
+            "heading": s.get("heading"),
+            "bullets": (s.get("bullets") or [])[:4],
+        }
+        for s in slides
+    ]
+    prompt = (
+        "You are a strict QA reviewer for a presentation.\n"
+        f"Topic: {topic}. Target language: {lang_meta['name']} ({lang_meta.get('iso') or 'custom'}).\n"
+        f"User details: {details or 'none'}. Require quiz: {bool(directives.get('require_quiz'))}.\n"
+        f"Deck JSON: {json.dumps({'title': title, 'subtitle': subtitle, 'slides': compact_slides}, ensure_ascii=False)[:6000]}\n"
+        'Return JSON: {"ok": true/false, "issues": ["short reason"]}'
+    )
+    try:
+        raw = await _call_gemini_with_retries(gate, prompt, 0.1, 2)
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not match:
+            return []
+        obj = json.loads(match.group(0))
+        if obj.get("ok") is False:
+            reasons = [str(x).strip() for x in (obj.get("issues") or []) if str(x).strip()]
+            return [f"ai_audit:{r}" for r in reasons[:5]] or ["ai_audit:quality_failed"]
+    except Exception as exc:
+        logger.warning("AI audit skipped: %s", exc)
+    return []
 
 
 def verify_presentation_requirements(
@@ -1219,7 +1287,6 @@ def verify_presentation_requirements(
     lang_meta: dict[str, str],
     directives: dict,
 ) -> list[str]:
-    """Строгая проверка соответствия презентации требованиям перед отправкой."""
     issues: list[str] = []
     expected_body = expected_body_slides_count(expected_count)
     if len(slides) != expected_body:
@@ -1344,22 +1411,6 @@ def build_pptx(
         s_bg.fill.solid()
         s_bg.fill.fore_color.rgb = slide_pal["slide_bg"]
         s_bg.line.fill.background()
-
-        if illustrated_bg and img_stream is not None:
-            try:
-                img_stream.seek(0)
-                bg_pic = slide.shapes.add_picture(
-                    img_stream, Inches(0), Inches(0), width=Inches(13.333), height=Inches(7.5)
-                )
-                # Отправляем на задний план и накрываем полупрозрачной вуалью для читаемости текста
-                slide.shapes._spTree.remove(bg_pic._element)
-                slide.shapes._spTree.insert(2, bg_pic._element)
-                veil = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
-                veil.fill.solid()
-                veil.fill.fore_color.rgb = slide_pal["slide_bg"]
-                veil.line.fill.background()
-            except Exception as exc:
-                logger.warning("background picture failed on slide %d: %s", idx, exc)
 
         top_bar = slide.shapes.add_shape(1, Inches(0.7), Inches(0.42), Inches(0.12), Inches(0.72))
         top_bar.fill.solid()
@@ -1494,7 +1545,7 @@ async def generate_deck(
         f"{strict_retry_note}"
         'Return ONLY JSON: {"title":"...","subtitle":"...","slides":[{"role":"intro","heading":"...","lead":"...","bullets":["..."],"fact":"...","image_query":"short english photo query"}]}'
     )
-    raw = await _call_gemini_with_retries(gate, prompt, 0.55 if strict_retry_note else 0.65, 4)
+    raw = await _call_gemini_with_retries(gate, prompt, 0.55 if strict_retry_note else 0.65, 3)
     title, subtitle, raw_slides = _parse_deck_json(raw, topic)
     return title, subtitle, _normalize_strict_order(raw_slides, lang_meta, slide_count), topic
 
@@ -1531,6 +1582,7 @@ async def main() -> None:
     bot = Bot(token=bot_token)
     dp = Dispatcher()
     gate = GeminiGate(genai.Client(api_key=gemini_api_key), concurrency=GEMINI_CONCURRENCY)
+    await gate.probe_models()
 
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
@@ -1725,7 +1777,7 @@ async def main() -> None:
             pptx_bytes = b""
             issues: list[str] = ["not_started"]
 
-            for attempt in range(2):
+            for attempt in range(MAX_DECK_RUNS):
                 retry_note = (
                     ""
                     if attempt == 0
@@ -1745,7 +1797,7 @@ async def main() -> None:
                         strict_retry_note=retry_note,
                     )
                 except Exception as exc:
-                    logger.warning("Deck generation failed on attempt %d: %s", attempt + 1, exc)
+                    logger.error("Deck generation failed on attempt %d: %s", attempt + 1, exc)
                     issues = [f"generation_error:{exc}"]
                     continue
 
@@ -1770,14 +1822,25 @@ async def main() -> None:
                 issues = verify_presentation_requirements(
                     title, subtitle, enriched, pptx_bytes, slide_count, lang_meta, directives
                 )
+                if not issues and deadline.has_time(20.0):
+                    audit_issues = await ai_audit_deck(
+                        gate, topic, title, subtitle, enriched, lang_meta, details, directives
+                    )
+                    issues.extend(audit_issues)
                 if not issues:
                     break
                 logger.warning("Attempt %d failed verification: %s", attempt + 1, issues)
 
             if issues:
+                human_issues = []
+                for item in issues:
+                    if item.startswith("generation_error:"):
+                        human_issues.append("ошибка ответа модели (подробности в логах)")
+                    else:
+                        human_issues.append(item)
                 await message.answer(
-                    "Презентация **не отправлена**, так как не прошла проверку требований:\n"
-                    + "\n".join(f"• {item}" for item in issues)
+                    "Презентация не отправлена, так как не прошла проверку требований:\n"
+                    + "\n".join(f"• {x}" for x in human_issues)
                 )
                 return
 
