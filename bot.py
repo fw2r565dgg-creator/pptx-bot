@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+import time
 from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
@@ -33,10 +34,16 @@ logging.basicConfig(
 logger = logging.getLogger("pptx-bot")
 
 MODEL_NAME = "gemini-3.5-flash-lite"
+MODEL_CANDIDATES = [
+    MODEL_NAME,
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
+
 DEFAULT_SLIDES = 6
 DEFAULT_LANG = "ru"
-MIN_SLIDES = 4
-MAX_SLIDES = 12
+MIN_SLIDES = 2
+MAX_SLIDES = 25
 
 LANG_META: dict[str, dict[str, str]] = {
     "uk": {
@@ -50,7 +57,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступ",
         "facts_heading": "Цікаві факти",
         "conclusion_heading": "Висновок",
-        "details_label": "Додаткові деталі",
+        "details_label": "Деталі",
         "slides_word": "слайдів",
     },
     "ru": {
@@ -64,7 +71,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Вступление",
         "facts_heading": "Интересные факты",
         "conclusion_heading": "Вывод",
-        "details_label": "Дополнительные детали",
+        "details_label": "Детали",
         "slides_word": "слайдов",
     },
     "en": {
@@ -78,7 +85,7 @@ LANG_META: dict[str, dict[str, str]] = {
         "intro_heading": "Introduction",
         "facts_heading": "Interesting Facts",
         "conclusion_heading": "Conclusion",
-        "details_label": "Additional Details",
+        "details_label": "Details",
         "slides_word": "slides",
     },
 }
@@ -93,7 +100,7 @@ STYLE_PRESETS: dict[str, dict] = {
         "text_fg": RGBColor(15, 23, 42),
         "muted_fg": RGBColor(71, 85, 105),
         "fact_bg": RGBColor(226, 232, 240),
-        "label": "Современный светлый",
+        "label": "Светлый современный",
     },
     "dark_neon": {
         "title_bg": RGBColor(10, 12, 24),
@@ -126,7 +133,7 @@ STYLE_PRESETS: dict[str, dict] = {
         "text_fg": RGBColor(15, 36, 29),
         "muted_fg": RGBColor(64, 92, 81),
         "fact_bg": RGBColor(209, 250, 229),
-        "label": "Природный зелёный",
+        "label": "Зелёный",
     },
     "pastel_warm": {
         "title_bg": RGBColor(67, 46, 62),
@@ -141,17 +148,11 @@ STYLE_PRESETS: dict[str, dict] = {
     },
 }
 
-DETAIL_PRESETS: dict[str, tuple[str, str]] = {
-    "compact": ("Кратко", "очень сжато, по 2-3 коротких тезиса без воды, без длинных вступлений"),
-    "detailed": ("Подробно", "максимум конкретики, цифр, примеров и развёрнутых тезисов"),
-    "dark": ("Тёмный фон", "тёмный фон, стиль неон, лаконичные подписи"),
-    "business": ("Деловой", "деловой стиль, строгий фон, акценты на метриках и выводах"),
-}
-
 user_slide_counts: dict[int, int] = {}
 user_languages: dict[int, str] = {}
+user_custom_languages: dict[int, str] = {}
 user_details: dict[int, str] = {}
-awaiting_details_users: set[int] = set()
+awaiting_input: dict[int, str] = {}  # "slides" | "lang" | "details"
 
 
 def require_env(name: str) -> str:
@@ -165,57 +166,79 @@ def clamp_slides(count: int) -> int:
     return max(MIN_SLIDES, min(MAX_SLIDES, count))
 
 
-def normalize_lang(lang: str | None) -> str:
-    code = (lang or "").strip().lower()
-    if code in LANG_META:
-        return code
-    return DEFAULT_LANG
+def get_lang_config(user_id: int) -> tuple[str, str, dict[str, str]]:
+    custom = (user_custom_languages.get(user_id) or "").strip()
+    if custom:
+        prompt_lang = f"in {custom} (strictly in {custom})"
+        base = dict(LANG_META["en"])
+        base["flag"] = "🌐"
+        base["name"] = custom
+        base["prompt_lang"] = prompt_lang
+        return f"custom:{custom}", custom, base
+
+    code = (user_languages.get(user_id) or DEFAULT_LANG).strip().lower()
+    if code not in LANG_META:
+        code = DEFAULT_LANG
+    meta = LANG_META[code]
+    return code, meta["name"], meta
 
 
-def build_controls_keyboard(
-    selected_slides: int, selected_lang: str, has_details: bool
-) -> InlineKeyboardMarkup:
-    lang_code = normalize_lang(selected_lang)
+def build_controls_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    selected_slides = clamp_slides(user_slide_counts.get(user_id, DEFAULT_SLIDES))
+    custom_lang = (user_custom_languages.get(user_id) or "").strip()
+    selected_code = (user_languages.get(user_id) or DEFAULT_LANG).strip().lower()
+    has_details = bool((user_details.get(user_id) or "").strip())
+
     slide_options = [4, 6, 8, 10]
     slide_row = [
         InlineKeyboardButton(
-            text=f"✓ {n}" if n == selected_slides else f"{n}",
+            text=f"✓ {n}" if (not custom_lang and n == selected_slides) else f"{n}",
             callback_data=f"slides:{n}",
         )
         for n in slide_options
     ]
+    slide_row.append(
+        InlineKeyboardButton(
+            text=f"✓ Другое ({selected_slides})" if selected_slides not in slide_options else "Другое",
+            callback_data="slides:custom",
+        )
+    )
+
     lang_row = [
         InlineKeyboardButton(
-            text=f"✓ {meta['flag']} {meta['name']}" if code == lang_code else f"{meta['flag']} {meta['name']}",
+            text=f"✓ {meta['flag']} {meta['name']}"
+            if (not custom_lang and code == selected_code)
+            else f"{meta['flag']} {meta['name']}",
             callback_data=f"lang:{code}",
         )
         for code, meta in LANG_META.items()
     ]
-    preset_row = [
-        InlineKeyboardButton(text=label, callback_data=f"preset:{key}")
-        for key, (label, _) in DETAIL_PRESETS.items()
-    ]
+    lang_row.append(
+        InlineKeyboardButton(
+            text=f"✓ 🌐 {custom_lang[:14]}" if custom_lang else "🌐 Другое",
+            callback_data="lang:custom",
+        )
+    )
+
     details_row = [
         InlineKeyboardButton(
-            text="✓ Детали заданы (изменить)" if has_details else "+ Добавить детали",
+            text="✓ Детали (изменить)" if has_details else "Детали",
             callback_data="details:set",
         ),
         InlineKeyboardButton(text="Сбросить детали", callback_data="details:clear"),
     ]
-    return InlineKeyboardMarkup(inline_keyboard=[slide_row, lang_row, preset_row, details_row])
+    return InlineKeyboardMarkup(inline_keyboard=[slide_row, lang_row, details_row])
 
 
 def parse_details_directives(details: str) -> dict:
     d = (details or "").lower()
 
-    # Объём текста
     verbosity = "normal"
-    if any(k in d for k in ("сжат", "корот", "минимум", "стисло", "коротко", "brief", "short", "concise")):
+    if any(k in d for k in ("сжат", "корот", "минимум", "стисло", "без воды", "brief", "short", "concise")):
         verbosity = "compact"
-    elif any(k in d for k in ("подроб", "развёрн", "развернут", "детальн", "максимум текст", "детально", "detailed")):
+    elif any(k in d for k in ("подроб", "развёрн", "развернут", "детальн", "максимум текст", "detailed")):
         verbosity = "detailed"
 
-    # Стиль и фон
     preset_key = "modern_light"
     if any(k in d for k in ("неон", "кибер", "neon", "cyber")):
         preset_key = "dark_neon"
@@ -240,20 +263,17 @@ def parse_details_directives(details: str) -> dict:
             palette["muted_fg"] = RGBColor(148, 163, 184)
             palette["fact_bg"] = RGBColor(30, 41, 59)
 
-    # Своя тематика фото из деталей
     photo_theme = ""
     m_photo = re.search(
-        r"(?:фото|картинк\w*|изображен\w*|фонов\w*\s+фото|images?|photos?)\s+"
+        r"(?:фото|картинк\w*|изображен\w*|images?|photos?)\s+"
         r"(?:в\s+стиле\s+|с\s+тематик\w*\s+|только\s+|на\s+тему\s+)?([a-zа-яёіїєґ0-9 ,_-]{2,60})",
         d,
     )
     if m_photo:
-        raw_p = m_photo.group(1)
-        raw_p = re.split(r"[|;\n]|(?:фон|стиль|сжат|корот|подроб)", raw_p)[0].strip(" ,.-")
+        raw_p = re.split(r"[|;\n]|(?:фон|стиль|сжат|корот|подроб)", m_photo.group(1))[0].strip(" ,.-")
         if raw_p and raw_p not in ("в", "на", "из", "с", "по", "не", "нет"):
             photo_theme = raw_p
 
-    # Отключить фото, если явно попросили
     no_images = any(k in d for k in ("без фото", "без картинок", "только текст", "no images", "text only"))
 
     return {
@@ -265,10 +285,10 @@ def parse_details_directives(details: str) -> dict:
     }
 
 
-def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, int, str, str]:
+def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, int, str, dict[str, str], str]:
     text = raw_text.strip()
     default_count = clamp_slides(user_slide_counts.get(user_id, DEFAULT_SLIDES))
-    default_lang = normalize_lang(user_languages.get(user_id, DEFAULT_LANG))
+    _, default_lang_label, default_meta = get_lang_config(user_id)
     saved_details = (user_details.get(user_id) or "").strip()
 
     inline_details = ""
@@ -300,28 +320,49 @@ def parse_topic_count_lang_details(raw_text: str, user_id: int) -> tuple[str, in
             cleaned = re.sub(pat, " ", cleaned, count=1, flags=re.IGNORECASE)
             break
 
+    lang_code = "custom"
+    lang_label = default_lang_label
+    lang_meta = dict(default_meta)
+
     lang_patterns = [
         (r"\b(?:українськ(?:а|ою|ий|ому)?|укр|uk|ua)\b", "uk"),
         (r"\b(?:русск(?:ий|ая|ом|ому)?|русс|rus|ru)\b", "ru"),
         (r"\b(?:англійськ(?:а|ою|ий)?|англ|английск(?:ий|ая|ом|ому)?|english|eng|en)\b", "en"),
     ]
-    found_lang: str | None = None
+    matched_preset = False
     for pat, code in lang_patterns:
         if re.search(pat, cleaned, flags=re.IGNORECASE):
-            found_lang = code
+            lang_code = code
+            lang_meta = dict(LANG_META[code])
+            lang_label = lang_meta["name"]
             cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
+            matched_preset = True
             break
+
+    if not matched_preset:
+        m_custom_lang = re.search(
+            r"\b(?:на\s+)?(немецк\w*|німецьк\w*|deutsch|german|француз\w*|french|испан\w*|spanish|итальян\w*|italian|польск\w*|polish|япон\w*|japanese|корейск\w*|korean|китайск\w*|chinese|турец\w*|turkish)\b",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if m_custom_lang:
+            raw_lang = m_custom_lang.group(1).strip()
+            lang_label = raw_lang
+            lang_meta = dict(LANG_META["en"])
+            lang_meta["flag"] = "🌐"
+            lang_meta["name"] = raw_lang
+            lang_meta["prompt_lang"] = f"in {raw_lang} (strictly in {raw_lang})"
+            cleaned = re.sub(re.escape(m_custom_lang.group(0)), " ", cleaned, flags=re.IGNORECASE)
 
     cleaned = re.sub(r"\s*[-–—:,()\[\]]+\s*", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?;:-")
 
     topic = cleaned if cleaned else main_part.strip()
     slide_count = found_count if found_count is not None else default_count
-    lang_code = found_lang if found_lang is not None else default_lang
 
     parts_details = [p.strip() for p in (saved_details, inline_details.strip()) if p.strip()]
-    details = " | ".join(parts_details)[:600]
-    return topic, slide_count, lang_code, details
+    details = " | ".join(parts_details)[:700]
+    return topic, slide_count, lang_code, lang_meta, details
 
 
 def _sanitize_query(query: str) -> str:
@@ -447,25 +488,17 @@ async def attach_images_to_slides(
     slides_data: list[dict], max_images: int, directives: dict
 ) -> list[dict]:
     if directives.get("no_images"):
-        enriched = []
-        for item in (slides_data or [])[:MAX_SLIDES]:
-            if isinstance(item, dict):
-                copy_item = dict(item)
-                copy_item["_image_stream"] = None
-                enriched.append(copy_item)
-        return enriched
+        return [dict(item, _image_stream=None) for item in (slides_data or [])[:MAX_SLIDES] if isinstance(item, dict)]
 
     timeout = ClientTimeout(total=15)
-    headers = {
-        "User-Agent": "pptx-telegram-bot/1.5 (https://github.com/fw2r565dgg-creator/pptx-bot)"
-    }
+    headers = {"User-Agent": "pptx-telegram-bot/1.6 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
     enriched: list[dict] = []
     images_added = 0
-    limit_images = max(2, min(8, (max_images * 2 + 2) // 3))
+    limit_images = max(2, min(10, (max_images * 2 + 2) // 3))
     photo_theme = (directives.get("photo_theme") or "").strip()
 
     async with ClientSession(timeout=timeout, headers=headers) as session:
-        for idx, item in enumerate((slides_data or [])[:MAX_SLIDES], start=1):
+        for item in (slides_data or [])[:MAX_SLIDES]:
             if not isinstance(item, dict):
                 continue
             copy_item = dict(item)
@@ -489,8 +522,7 @@ async def attach_images_to_slides(
     return enriched
 
 
-def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) -> list[dict]:
-    meta = LANG_META[normalize_lang(lang_code)]
+def _normalize_strict_order(slides: list[dict], lang_meta: dict[str, str], details: str) -> list[dict]:
     intro_slide: dict | None = None
     facts_slide: dict | None = None
     conclusion_slide: dict | None = None
@@ -503,16 +535,16 @@ def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) ->
         if role in ("intro", "introduction") and intro_slide is None:
             intro_slide = dict(item)
             intro_slide["role"] = "intro"
-            intro_slide["heading"] = str(intro_slide.get("heading") or meta["intro_heading"]).strip()
+            intro_slide["heading"] = str(intro_slide.get("heading") or lang_meta["intro_heading"]).strip()
         elif role in ("facts", "interesting_facts") and facts_slide is None:
             facts_slide = dict(item)
             facts_slide["role"] = "facts"
-            facts_slide["heading"] = str(facts_slide.get("heading") or meta["facts_heading"]).strip()
+            facts_slide["heading"] = str(facts_slide.get("heading") or lang_meta["facts_heading"]).strip()
         elif role in ("conclusion", "outro", "summary") and conclusion_slide is None:
             conclusion_slide = dict(item)
             conclusion_slide["role"] = "conclusion"
             conclusion_slide["heading"] = str(
-                conclusion_slide.get("heading") or meta["conclusion_heading"]
+                conclusion_slide.get("heading") or lang_meta["conclusion_heading"]
             ).strip()
         else:
             body = dict(item)
@@ -522,9 +554,9 @@ def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) ->
     if intro_slide is None:
         intro_slide = {
             "role": "intro",
-            "heading": meta["intro_heading"],
-            "lead": meta["default_subtitle"],
-            "bullets": [meta["default_bullet"]],
+            "heading": lang_meta["intro_heading"],
+            "lead": lang_meta["default_subtitle"],
+            "bullets": [lang_meta["default_bullet"]],
             "fact": "",
             "image_query": "",
         }
@@ -537,20 +569,20 @@ def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) ->
         ][:4]
         facts_slide = {
             "role": "facts",
-            "heading": meta["facts_heading"],
+            "heading": lang_meta["facts_heading"],
             "lead": "",
-            "bullets": collected_facts or [meta["default_bullet"]],
+            "bullets": collected_facts or [lang_meta["default_bullet"]],
             "fact": "",
             "image_query": "",
         }
 
     if conclusion_slide is None:
-        conclusion_bullets = [meta["default_bullet"]]
+        conclusion_bullets = [lang_meta["default_bullet"]]
         if details:
-            conclusion_bullets.append(f"{meta['details_label']}: {details}")
+            conclusion_bullets.append(f"{lang_meta['details_label']}: {details}")
         conclusion_slide = {
             "role": "conclusion",
-            "heading": meta["conclusion_heading"],
+            "heading": lang_meta["conclusion_heading"],
             "lead": "",
             "bullets": conclusion_bullets,
             "fact": "",
@@ -558,24 +590,22 @@ def _normalize_strict_order(slides: list[dict], lang_code: str, details: str) ->
         }
     elif details:
         c_bullets = list(conclusion_slide.get("bullets") or [])
-        marker = f"{meta['details_label']}: {details}"
+        marker = f"{lang_meta['details_label']}: {details}"
         if marker not in c_bullets:
             c_bullets.append(marker)
         conclusion_slide["bullets"] = c_bullets[:6]
 
-    normalized = [intro_slide] + body_slides + [facts_slide, conclusion_slide]
-    return normalized[:MAX_SLIDES]
+    return ([intro_slide] + body_slides + [facts_slide, conclusion_slide])[:MAX_SLIDES]
 
 
 def build_pptx(
     title: str,
     subtitle: str,
     slides_data: list[dict],
-    lang_code: str,
+    lang_meta: dict[str, str],
     details: str,
     directives: dict,
 ) -> bytes:
-    meta = LANG_META[normalize_lang(lang_code)]
     palette = directives["palette"]
     verbosity = directives["verbosity"]
 
@@ -584,10 +614,9 @@ def build_pptx(
     prs.slide_height = Inches(7.5)
     blank = prs.slide_layouts[6]
 
-    safe_title = (title or meta["default_title"]).strip()[:120]
-    safe_subtitle = (subtitle or meta["default_subtitle"]).strip()[:180]
+    safe_title = (title or lang_meta["default_title"]).strip()[:120]
+    safe_subtitle = (subtitle or lang_meta["default_subtitle"]).strip()[:180]
 
-    # Титульный слайд
     slide = prs.slides.add_slide(blank)
     bg = slide.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
     bg.fill.solid()
@@ -621,7 +650,7 @@ def build_pptx(
         dtf = det_box.text_frame
         dtf.word_wrap = True
         dp = dtf.paragraphs[0]
-        dp.text = f"{meta['details_label']}: {details[:200]}"
+        dp.text = f"{lang_meta['details_label']}: {details[:200]}"
         dp.font.size = Pt(15)
         dp.font.color.rgb = palette["title_sub"]
 
@@ -668,7 +697,7 @@ def build_pptx(
         img_stream: io.BytesIO | None = item.get("_image_stream")
         clean_bullets = [str(b).strip()[:280] for b in bullets if str(b).strip()][:max_bullets]
         if not clean_bullets:
-            clean_bullets = [meta["default_bullet"]]
+            clean_bullets = [lang_meta["default_bullet"]]
 
         text_width = Inches(6.55) if img_stream is not None else Inches(11.8)
         y_cursor = Inches(1.35)
@@ -707,7 +736,7 @@ def build_pptx(
             f_tf = f_box.text_frame
             f_tf.word_wrap = True
             fp = f_tf.paragraphs[0]
-            fp.text = f"{meta['fact_label']}: {fact}"
+            fp.text = f"{lang_meta['fact_label']}: {fact}"
             fp.font.size = Pt(14)
             fp.font.bold = True
             fp.font.color.rgb = palette["text_fg"]
@@ -755,13 +784,12 @@ async def generate_deck(
     client: genai.Client,
     topic: str,
     slide_count: int,
-    lang_code: str,
+    lang_meta: dict[str, str],
     details: str,
     directives: dict,
 ) -> tuple[str, str, list[dict]]:
-    meta = LANG_META[normalize_lang(lang_code)]
-    content_slides = max(1, slide_count - 4)
-    image_hint_slides = 0 if directives.get("no_images") else max(2, min(8, (slide_count * 2 + 2) // 3))
+    content_slides = max(0, slide_count - 4)
+    image_hint_slides = 0 if directives.get("no_images") else max(2, min(10, (slide_count * 2 + 2) // 3))
 
     verbosity_rule = {
         "compact": "CRITICAL: Keep text VERY concise and compressed. 2-3 short bullets per slide (6-11 words each), empty lead/fact if possible.",
@@ -783,13 +811,13 @@ async def generate_deck(
 
     prompt = (
         f"You are an editor creating presentations. Topic: «{topic}». "
-        f"Write ALL text fields in {meta['prompt_lang']}. {verbosity_rule}\n"
+        f"Write ALL text fields {lang_meta['prompt_lang']}. {verbosity_rule}\n"
         f"{details_block}"
         "Follow this STRICT slide order in `slides`:\n"
-        f"1) 1 slide with role='intro' (heading='{meta['intro_heading']}').\n"
+        f"1) 1 slide with role='intro' (heading='{lang_meta['intro_heading']}').\n"
         f"2) {content_slides} slides with role='content'.\n"
-        f"3) 1 slide with role='facts' (heading='{meta['facts_heading']}').\n"
-        f"4) 1 slide with role='conclusion' (heading='{meta['conclusion_heading']}', incorporating user details/ending).\n"
+        f"3) 1 slide with role='facts' (heading='{lang_meta['facts_heading']}').\n"
+        f"4) 1 slide with role='conclusion' (heading='{lang_meta['conclusion_heading']}', incorporating user details/ending).\n"
         "Return ONLY valid JSON:\n"
         '{"title": "...", "subtitle": "...", '
         '"slides": [{"role": "intro", "heading": "...", "lead": "...", '
@@ -798,26 +826,37 @@ async def generate_deck(
     )
 
     def _call() -> str:
-        try:
-            cfg = types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.55 if directives["verbosity"] == "compact" else 0.7,
-            )
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
-                config=cfg,
-            )
-        except Exception:
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
-            )
-        return getattr(resp, "text", "") or ""
+        last_exc: Exception | None = None
+        for model_id in MODEL_CANDIDATES:
+            for attempt in range(3):
+                try:
+                    cfg = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.55 if directives["verbosity"] == "compact" else 0.7,
+                    )
+                    resp = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=cfg,
+                    )
+                    text = getattr(resp, "text", "") or ""
+                    if text.strip():
+                        return text
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    transient = any(code in msg for code in ("503", "429", "UNAVAILABLE", "overloaded"))
+                    logger.warning("Gemini call failed (model=%s, attempt=%d): %s", model_id, attempt + 1, exc)
+                    if not transient:
+                        break
+                    time.sleep(2 ** (attempt + 1))
+        if last_exc:
+            raise last_exc
+        return ""
 
     raw = await asyncio.to_thread(_call)
     title, subtitle, raw_slides = _parse_deck_json(raw, topic)
-    ordered = _normalize_strict_order(raw_slides, lang_code, details)
+    ordered = _normalize_strict_order(raw_slides, lang_meta, details)
     return title, subtitle, ordered
 
 
@@ -857,44 +896,37 @@ async def main() -> None:
 
     def _status_text(uid: int) -> str:
         s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        l_name = LANG_META[l_code]["name"]
+        _, lang_name, _ = get_lang_config(uid)
         det = (user_details.get(uid) or "").strip()
         directives = parse_details_directives(det)
         style_name = directives["palette"]["label"]
-        det_line = f"Детали: {det} (режим: {directives['verbosity']}, стиль: {style_name})" if det else "Детали: не заданы"
+        det_line = f"Детали: {det} (стиль: {style_name})" if det else "Детали: не заданы"
         return (
-            f"Настройки: {s} слайдов · {l_name}\n"
+            f"Настройки: {s} слайдов · {lang_name}\n"
             f"{det_line}\n"
             "Порядок: Титул → Вступление → Темы → Интересные факты → Вывод.\n"
-            "Команды: /slides 7, /lang uk|ru|en, /details <текст> или /details clear.\n"
-            "Пример: «Космос 7 слайдов | сжато, тёмный фон, фото туманностей, в конце вопросы»."
+            "Команды: /slides <число>, /lang <язык>, /details <текст> или /details clear."
         )
 
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
-        s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        has_det = bool((user_details.get(uid) or "").strip())
-        await message.answer(
-            _status_text(uid),
-            reply_markup=build_controls_keyboard(s, l_code, has_det),
-        )
+        awaiting_input.pop(uid, None)
+        await message.answer(_status_text(uid), reply_markup=build_controls_keyboard(uid))
 
     @dp.message(Command("slides"))
     async def cmd_slides(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         parts = (message.text or "").split(maxsplit=1)
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         if len(parts) == 2 and parts[1].strip().isdigit():
             user_slide_counts[uid] = clamp_slides(int(parts[1].strip()))
-        has_det = bool((user_details.get(uid) or "").strip())
+            awaiting_input.pop(uid, None)
+            await message.answer(_status_text(uid), reply_markup=build_controls_keyboard(uid))
+            return
+        awaiting_input[uid] = "slides"
         await message.answer(
-            _status_text(uid),
-            reply_markup=build_controls_keyboard(
-                clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES)), l_code, has_det
-            ),
+            f"Напиши любое число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
+            reply_markup=build_controls_keyboard(uid),
         )
 
     @dp.message(Command("lang"))
@@ -902,16 +934,21 @@ async def main() -> None:
         uid = message.from_user.id if message.from_user else 0
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) == 2:
-            raw_code = parts[1].strip().lower()
-            mapped = {"ua": "uk", "ukr": "uk", "rus": "ru", "eng": "en"}.get(raw_code, raw_code)
+            raw_code = parts[1].strip()
+            low = raw_code.lower()
+            mapped = {"ua": "uk", "ukr": "uk", "rus": "ru", "eng": "en"}.get(low, low)
             if mapped in LANG_META:
                 user_languages[uid] = mapped
-        s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        has_det = bool((user_details.get(uid) or "").strip())
+                user_custom_languages.pop(uid, None)
+            else:
+                user_custom_languages[uid] = raw_code[:50]
+            awaiting_input.pop(uid, None)
+            await message.answer(_status_text(uid), reply_markup=build_controls_keyboard(uid))
+            return
+        awaiting_input[uid] = "lang"
         await message.answer(
-            _status_text(uid),
-            reply_markup=build_controls_keyboard(s, l_code, has_det),
+            "Напиши язык (например: немецкий, Deutsch, испанский):",
+            reply_markup=build_controls_keyboard(uid),
         )
 
     @dp.message(Command("details"))
@@ -922,36 +959,36 @@ async def main() -> None:
             val = parts[1].strip()
             if val.lower() in ("clear", "reset", "off", "сброс"):
                 user_details.pop(uid, None)
-                awaiting_details_users.discard(uid)
             else:
-                user_details[uid] = val[:600]
-                awaiting_details_users.discard(uid)
-        else:
-            awaiting_details_users.add(uid)
-        s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        has_det = bool((user_details.get(uid) or "").strip())
+                user_details[uid] = val[:700]
+            awaiting_input.pop(uid, None)
+            await message.answer(_status_text(uid), reply_markup=build_controls_keyboard(uid))
+            return
+        awaiting_input[uid] = "details"
         await message.answer(
-            _status_text(uid) + ("\nНапиши следующим сообщением детали для презентации." if uid in awaiting_details_users else ""),
-            reply_markup=build_controls_keyboard(s, l_code, has_det),
+            "Напиши детали (объём текста, фон, тематика фото, что добавить в конце):",
+            reply_markup=build_controls_keyboard(uid),
         )
 
     @dp.callback_query(F.data.startswith("slides:"))
     async def on_slides_callback(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         raw_val = (callback.data or "").split(":", maxsplit=1)[-1]
+        if raw_val == "custom":
+            awaiting_input[uid] = "slides"
+            if callback.message:
+                await callback.message.answer(f"Напиши любое число слайдов ({MIN_SLIDES}–{MAX_SLIDES}).")
+            await callback.answer("Своё число")
+            return
         if not raw_val.isdigit():
             await callback.answer()
             return
         count = clamp_slides(int(raw_val))
         user_slide_counts[uid] = count
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        has_det = bool((user_details.get(uid) or "").strip())
+        awaiting_input.pop(uid, None)
         if callback.message:
             try:
-                await callback.message.edit_reply_markup(
-                    reply_markup=build_controls_keyboard(count, l_code, has_det)
-                )
+                await callback.message.edit_reply_markup(reply_markup=build_controls_keyboard(uid))
             except TelegramBadRequest:
                 pass
             await callback.message.answer(f"Ок, {count} слайдов. Теперь отправь тему.")
@@ -961,67 +998,40 @@ async def main() -> None:
     async def on_lang_callback(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         raw_code = (callback.data or "").split(":", maxsplit=1)[-1]
+        if raw_code == "custom":
+            awaiting_input[uid] = "lang"
+            if callback.message:
+                await callback.message.answer("Напиши язык (например: немецкий, Deutsch, французский).")
+            await callback.answer("Другой язык")
+            return
         if raw_code not in LANG_META:
             await callback.answer()
             return
         user_languages[uid] = raw_code
-        count = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        has_det = bool((user_details.get(uid) or "").strip())
+        user_custom_languages.pop(uid, None)
+        awaiting_input.pop(uid, None)
         if callback.message:
             try:
-                await callback.message.edit_reply_markup(
-                    reply_markup=build_controls_keyboard(count, raw_code, has_det)
-                )
+                await callback.message.edit_reply_markup(reply_markup=build_controls_keyboard(uid))
             except TelegramBadRequest:
                 pass
             await callback.message.answer(f"Язык: {LANG_META[raw_code]['name']}. Теперь отправь тему.")
         await callback.answer(LANG_META[raw_code]["name"])
 
-    @dp.callback_query(F.data.startswith("preset:"))
-    async def on_preset_callback(callback: CallbackQuery) -> None:
-        uid = callback.from_user.id if callback.from_user else 0
-        key = (callback.data or "").split(":", maxsplit=1)[-1]
-        preset = DETAIL_PRESETS.get(key)
-        if not preset:
-            await callback.answer()
-            return
-        label, desc = preset
-        current = (user_details.get(uid) or "").strip()
-        user_details[uid] = f"{current} | {desc}".strip(" |")[:600] if current else desc
-        count = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
-        if callback.message:
-            try:
-                await callback.message.edit_reply_markup(
-                    reply_markup=build_controls_keyboard(count, l_code, True)
-                )
-            except TelegramBadRequest:
-                pass
-            await callback.message.answer(f"Добавлен пресет «{label}». Детали: {user_details[uid]}")
-        await callback.answer(label)
-
     @dp.callback_query(F.data.startswith("details:"))
     async def on_details_callback(callback: CallbackQuery) -> None:
         uid = callback.from_user.id if callback.from_user else 0
         action = (callback.data or "").split(":", maxsplit=1)[-1]
-        count = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-        l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
         if action == "clear":
             user_details.pop(uid, None)
-            awaiting_details_users.discard(uid)
+            awaiting_input.pop(uid, None)
             msg = "Детали сброшены."
         else:
-            awaiting_details_users.add(uid)
-            msg = (
-                "Напиши детали: объём текста (сжато/подробно), тематику фото, "
-                "фон/стиль (тёмный, неон, деловой, пастель) и что добавить в конце."
-            )
-        has_det = bool((user_details.get(uid) or "").strip())
+            awaiting_input[uid] = "details"
+            msg = "Напиши детали (объём текста, фон, тематика фото, что добавить в конце)."
         if callback.message:
             try:
-                await callback.message.edit_reply_markup(
-                    reply_markup=build_controls_keyboard(count, l_code, has_det)
-                )
+                await callback.message.edit_reply_markup(reply_markup=build_controls_keyboard(uid))
             except TelegramBadRequest:
                 pass
             await callback.message.answer(msg)
@@ -1034,35 +1044,64 @@ async def main() -> None:
             return
 
         uid = message.from_user.id if message.from_user else 0
-        if uid in awaiting_details_users:
-            awaiting_details_users.discard(uid)
-            user_details[uid] = raw_text[:600]
-            s = clamp_slides(user_slide_counts.get(uid, DEFAULT_SLIDES))
-            l_code = normalize_lang(user_languages.get(uid, DEFAULT_LANG))
+        mode = awaiting_input.get(uid)
+
+        if mode == "slides":
+            digits = re.findall(r"\d+", raw_text)
+            if not digits:
+                await message.answer(f"Нужно число от {MIN_SLIDES} до {MAX_SLIDES}, например: 7")
+                return
+            count = clamp_slides(int(digits[0]))
+            user_slide_counts[uid] = count
+            awaiting_input.pop(uid, None)
             await message.answer(
-                f"Детали сохранены: {user_details[uid]}\nТеперь отправь тему презентации.",
-                reply_markup=build_controls_keyboard(s, l_code, True),
+                f"Установлено: {count} слайдов. Теперь отправь тему.",
+                reply_markup=build_controls_keyboard(uid),
             )
             return
 
-        topic, slide_count, lang_code, details = parse_topic_count_lang_details(raw_text, uid)
+        if mode == "lang":
+            low = raw_text.lower()
+            mapped = {"украинский": "uk", "українська": "uk", "uk": "uk", "русский": "ru", "ru": "ru", "английский": "en", "english": "en", "en": "en"}.get(low)
+            if mapped:
+                user_languages[uid] = mapped
+                user_custom_languages.pop(uid, None)
+                label = LANG_META[mapped]["name"]
+            else:
+                user_custom_languages[uid] = raw_text[:50]
+                label = user_custom_languages[uid]
+            awaiting_input.pop(uid, None)
+            await message.answer(
+                f"Язык установлен: {label}. Теперь отправь тему.",
+                reply_markup=build_controls_keyboard(uid),
+            )
+            return
+
+        if mode == "details":
+            user_details[uid] = raw_text[:700]
+            awaiting_input.pop(uid, None)
+            await message.answer(
+                f"Детали сохранены: {user_details[uid]}\nТеперь отправь тему.",
+                reply_markup=build_controls_keyboard(uid),
+            )
+            return
+
+        topic, slide_count, _, lang_meta, details = parse_topic_count_lang_details(raw_text, uid)
         directives = parse_details_directives(details)
-        lang_meta = LANG_META[lang_code]
 
         wait_msg = await message.answer(
-            f"Генерирую презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']}, "
-            f"стиль: {directives['palette']['label']})..."
+            f"Генерирую презентацию ({slide_count} {lang_meta['slides_word']}, {lang_meta['name']})..."
         )
         try:
             title, subtitle, slides = await generate_deck(
-                client, topic[:500], slide_count, lang_code, details, directives
+                client, topic[:500], slide_count, lang_meta, details, directives
             )
             enriched_slides = await attach_images_to_slides(slides, slide_count, directives)
             pptx_bytes = await asyncio.to_thread(
-                build_pptx, title, subtitle, enriched_slides, lang_code, details, directives
+                build_pptx, title, subtitle, enriched_slides, lang_meta, details, directives
             )
             safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "presentation"
-            doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}_{lang_code}.pptx")
+            doc = BufferedInputFile(pptx_bytes, filename=f"{safe_name}.pptx")
             await message.answer_document(
                 doc, caption=f"{title} ({len(enriched_slides) + 1} {lang_meta['slides_word']})"
             )
