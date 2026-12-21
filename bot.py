@@ -38,9 +38,11 @@ from aiogram.types import (
 from aiohttp import ClientSession, ClientTimeout, web
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+from font_roboto import Roboto, RobotoBold
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 from pydantic import BaseModel
@@ -61,7 +63,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "4"
+VERSION = "6"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -87,7 +89,7 @@ THEMES = {
 
 # настроение фото: надпись на кнопке и слово для поиска
 MOODS = {
-    "": ("Авто", ""),
+    "": ("обычные", ""),
     "fun": ("Весёлые", "funny"),
     "cute": ("Милые", "cute"),
     "sad": ("Грустные", "sad"),
@@ -129,6 +131,7 @@ class Settings:
     details: str = ""
     background: str = ""      # "" = по теме, иначе слова пользователя
     mood: str = ""            # код из MOODS или свои слова
+    theme: str = ""           # "" = по теме, иначе ключ из THEMES
 
 
 class Store:
@@ -163,29 +166,55 @@ def lang_info(code: str) -> dict:
     return {"button": f"🌐 {code}", "prompt": code, "quiz": "", "fact": "", "thanks": "", "answers": ""}
 
 
-def keyboard(s: Settings) -> InlineKeyboardMarkup:
-    def btn(text: str, data: str, on: bool = False) -> InlineKeyboardButton:
-        return InlineKeyboardButton(text=f"✓ {text}" if on else text, callback_data=data)
+# названия для меню
+COLOR_NAMES = {"bright": "🌈 Яркие", "light": "🔵 Светлые", "dark": "🌙 Тёмные",
+               "green": "🌿 Зелёные", "warm": "🧡 Тёплые", "pink": "🌸 Розовые"}
+BACKGROUND_CHOICES = ("Собачки", "Котики", "Космос", "Цветы", "Природа", "Море", "Спорт", "Музыка")
 
+
+def btn(text: str, data: str, on: bool = False) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=f"✓ {text}" if on else text, callback_data=data)
+
+
+def grid(buttons: list, per_row: int = 2) -> list:
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
+
+
+def keyboard(s: Settings) -> InlineKeyboardMarkup:
+    """Главное меню: на каждой кнопке видно, что сейчас выбрано."""
     presets = (4, 6, 8, 10)
     custom = s.lang not in LANGS
+    color = COLOR_NAMES.get(s.theme, "по теме")
+    background = s.background[:18] or "по теме"
+    mood = MOODS[s.mood][0].lower() if s.mood in MOODS else s.mood[:18]
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn(str(n), f"slides:{n}", s.slides == n) for n in presets]
         + [btn("Другое" if s.slides in presets else str(s.slides), "slides:custom", s.slides not in presets)],
         [btn(v["button"], f"lang:{k}", s.lang == k) for k, v in LANGS.items()]
         + [btn(f"🌐 {s.lang[:10]}" if custom else "🌐 Другое", "lang:custom", custom)],
-        [btn("Детали", "details:set", bool(s.details)), btn("Сбросить детали", "details:clear")],
-        [btn(f"Фон: {s.background[:14] or 'авто'}", "bg:set"), btn("Фон авто", "bg:clear")],
-        [btn(f"Фото: {MOODS[s.mood][0] if s.mood in MOODS else s.mood[:14]}", "mood:menu")],
+        [btn(f"Цвета: {color}", "menu:color")],
+        [btn(f"Рисунки на фоне: {background}", "menu:bg")],
+        [btn(f"Фото: {mood}", "menu:mood")],
+        [btn("📝 Пожелания", "details:set", bool(s.details)), btn("🗑 Очистить", "details:clear")],
     ])
 
 
-def mood_keyboard(s: Settings) -> InlineKeyboardMarkup:
-    buttons = [InlineKeyboardButton(text=f"✓ {name}" if s.mood == code else name,
-                                    callback_data=f"mood:{code or 'auto'}")
-               for code, (name, _) in MOODS.items()]
-    own = InlineKeyboardButton(text="Своё…", callback_data="mood:custom")
-    return InlineKeyboardMarkup(inline_keyboard=[buttons[:3], buttons[3:] + [own]])
+def submenu(kind: str, s: Settings) -> tuple[str, InlineKeyboardMarkup]:
+    if kind == "color":
+        title = "Выбери цвета презентации:"
+        items = [btn("По теме", "color:auto", not s.theme)]
+        items += [btn(name, f"color:{key}", s.theme == key) for key, name in COLOR_NAMES.items()]
+    elif kind == "bg":
+        title = "Что нарисовать на фоне слайдов?"
+        items = [btn("По теме", "bg:auto", not s.background)]
+        items += [btn(name, f"bg:{name}", s.background == name) for name in BACKGROUND_CHOICES]
+        items.append(btn("✏️ Своё", "bg:custom", bool(s.background) and s.background not in BACKGROUND_CHOICES))
+    else:
+        title = "Какие фотографии подбирать?"
+        items = [btn(name.capitalize(), f"mood:{code or 'auto'}", s.mood == code)
+                 for code, (name, _) in MOODS.items()]
+        items.append(btn("✏️ Своё", "mood:custom", s.mood not in MOODS))
+    return title, InlineKeyboardMarkup(inline_keyboard=grid(items) + [[btn("← Назад", "menu:main")]])
 
 
 # ───────────────────────── Gemini ─────────────────────────
@@ -325,7 +354,7 @@ so never mention design wishes in the text."""
 
 
 async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, details: str,
-                        background: str = "", mood: str = "") -> dict:
+                        background: str = "", mood: str = "", color: str = "") -> dict:
     lang = lang_info(lang_code)
     quiz_on = total >= 3 and wants_quiz(details)
     count = total - 1 - int(quiz_on)  # минус титульный и слайд с вопросами
@@ -362,6 +391,8 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
     bright = bool(re.search(BRIGHT_WORDS, low))
     if bright:
         theme = "bright"
+    if color in THEMES:  # выбор в меню важнее всего
+        theme, bright = color, color == "bright"
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
@@ -941,6 +972,87 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
     return out.getvalue()
 
 
+# ───────────────────────── PDF для просмотра ─────────────────────────
+# Просмотрщик на iPad/iPhone иногда зависает на «Загрузка…» в pptx, а PDF открывает сразу.
+# Страницы рисуются прямо из готовой презентации, поэтому выглядят так же.
+
+PX = 120          # пикселей на дюйм: слайд 13.333×7.5" → 1600×900
+EMU = 914400      # единиц pptx в дюйме
+
+
+def wrap_text(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
+    lines, line = [], ""
+    for word in text.split():
+        candidate = f"{line} {word}".strip()
+        if font.getlength(candidate) <= width:
+            line = candidate
+            continue
+        if line:
+            lines.append(line)
+        line = word
+        while len(line) > 1 and font.getlength(line) > width:  # очень длинное слово режем
+            cut = len(line) - 1
+            while cut > 1 and font.getlength(line[:cut]) > width:
+                cut -= 1
+            lines.append(line[:cut])
+            line = line[cut:]
+    return lines + [line] if line else lines
+
+
+def draw_textbox(page: Image.Image, shape, box: tuple) -> None:
+    x, y, w, h = box
+    pad_x, pad_y = 0.1 * PX, 0.05 * PX
+    rows = []  # (строка, шрифт, цвет, выравнивание, высота)
+    for para in shape.text_frame.paragraphs:
+        if not para.runs:
+            continue
+        style = para.runs[0].font
+        size = style.size.pt * PX / 72
+        font = ImageFont.truetype(RobotoBold if style.bold else Roboto, round(size))
+        color = hex_rgb(str(style.color.rgb))
+        for line in wrap_text(para.text, font, w - 2 * pad_x):
+            rows.append([line, font, color, para.alignment, size * 1.2])
+        if rows and para.space_after:
+            rows[-1][4] += para.space_after.pt * PX / 72
+    total = sum(row[4] for row in rows)
+    anchor = shape.text_frame.vertical_anchor
+    top = y + (max(0, (h - total) / 2) if anchor == MSO_ANCHOR.MIDDLE else pad_y)
+    draw = ImageDraw.Draw(page)
+    for line, font, color, align, height in rows:
+        length = font.getlength(line)
+        if align == PP_ALIGN.CENTER:
+            left = x + (w - length) / 2
+        elif align == PP_ALIGN.RIGHT:
+            left = x + w - pad_x - length
+        else:
+            left = x + pad_x
+        draw.text((left, top), line, font=font, fill=color)
+        top += height
+
+
+def build_pdf(pptx_data: bytes) -> bytes:
+    prs = Presentation(io.BytesIO(pptx_data))
+    size = (round(prs.slide_width * PX / EMU), round(prs.slide_height * PX / EMU))
+    pages = []
+    for slide in prs.slides:
+        page = Image.new("RGB", size, "white")
+        for shape in slide.shapes:
+            box = tuple(round(v * PX / EMU) for v in (shape.left, shape.top, shape.width, shape.height))
+            x, y, w, h = box
+            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                with Image.open(io.BytesIO(shape.image.blob)) as picture:
+                    page.paste(picture.convert("RGB").resize((w, h), Image.Resampling.LANCZOS), (x, y))
+            elif shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
+                ImageDraw.Draw(page).rectangle([x, y, x + w, y + h],
+                                               fill=hex_rgb(str(shape.fill.fore_color.rgb)))
+            elif shape.has_text_frame:
+                draw_textbox(page, shape, box)
+        pages.append(page)
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=PX, quality=85)
+    return out.getvalue()
+
+
 # ───────────────────────── Бот ─────────────────────────
 
 
@@ -970,7 +1082,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
     prompts = {
         "slides": f"Напиши число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
         "lang": "Напиши язык:",
-        "details": "Напиши детали (например: интересно, с вопросами, тёмный фон):",
+        "details": "Напиши пожелания (например: интересно, с вопросами в конце):",
         "bg": "Что нарисовать на фоне? Например: собачки, космос, цветы. Или напиши «авто».",
         "mood": "Какие фото хочешь? Например: грустные, уютные, ностальгия. Или «авто».",
     }
@@ -998,39 +1110,41 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         awaiting[message.from_user.id] = mode
         await message.answer(prompts[mode])
 
-    @dp.callback_query(F.data.regexp(r"^(slides|lang|details|bg|mood):"))
+    async def show(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup):
+        """Меняет то же самое сообщение, чтобы не засорять чат."""
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest:
+            pass  # ничего не изменилось
+
+    @dp.callback_query(F.data.regexp(r"^(menu|slides|lang|details|color|bg|mood):"))
     async def buttons(callback: CallbackQuery):
         uid = callback.from_user.id
         kind, value = callback.data.split(":", 1)
         s = store.get(uid)
         await callback.answer()
+        awaiting.pop(uid, None)
         if value in ("custom", "set"):
             awaiting[uid] = kind
             await callback.message.answer(prompts[kind])
             return
-        awaiting.pop(uid, None)
-        if value == "menu":
-            await callback.message.answer("Настроение фотографий:", reply_markup=mood_keyboard(s))
+        if kind == "menu" and value != "main":
+            await show(callback, *submenu(value, s))
             return
-        if kind == "mood":
-            s.mood = "" if value == "auto" else value
-            store.save()
-            await callback.message.edit_text("Настроение фотографий выбрано. Теперь отправь тему.",
-                                             reply_markup=keyboard(s))
-            return
-        if kind == "bg":
-            s.background = ""
-        elif kind == "slides":
+        if kind == "slides":
             s.slides = int(value)
         elif kind == "lang":
             s.lang = value
-        else:
+        elif kind == "details":
             s.details = ""
+        elif kind == "color":
+            s.theme = value if value in THEMES else ""
+        elif kind == "bg":
+            s.background = "" if value == "auto" else value
+        elif kind == "mood":
+            s.mood = "" if value == "auto" else value
         store.save()
-        try:
-            await callback.message.edit_reply_markup(reply_markup=keyboard(s))
-        except TelegramBadRequest:
-            pass  # клавиатура не изменилась
+        await show(callback, "Выбери параметры или отправь тему.", keyboard(s))
 
     @dp.message(F.text)
     async def text_message(message: Message):
@@ -1064,7 +1178,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 reply = "Настроение фото сохранено."
         elif mode == "details":
             s.details = text[:MAX_DETAILS_LEN]
-            reply = "Детали сохранены. Теперь отправь тему."
+            reply = "Пожелания сохранены. Теперь отправь тему."
         else:
             await make_presentation(message, text, s)
             return
@@ -1081,7 +1195,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             await message.answer("Уже собираю презентацию. Дождись завершения.")
             return
         busy.add(uid)
-        lang_code, bg_wish, mood = s.lang, s.background, s.mood  # фиксируем настройки
+        lang_code, bg_wish, mood, color = s.lang, s.background, s.mood, s.theme  # фиксируем настройки
         status = None
 
         async def heartbeat():
@@ -1093,7 +1207,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 await asyncio.sleep(5)
 
         async def build():
-            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood)
+            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood, color)
             picture = None
             if deck["background_query"]:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
@@ -1101,14 +1215,23 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             photos = await fetch_photos([sl["image_query"] for sl in deck["slides"]],
                                         deck["mood_word"], deck["mood"], bright=deck["bright"])
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
-            return deck, photos, data
+            try:
+                pdf = await asyncio.to_thread(build_pdf, data)
+            except Exception:
+                log.exception("PDF не получился, отправляю только pptx")
+                pdf = None
+            return deck, photos, data, pdf
 
         beat = asyncio.create_task(heartbeat())
         try:
             status = await message.answer(f"Собираю презентацию: {topic[:200]} (слайдов: {count})…")
-            deck, photos, data = await asyncio.wait_for(build(), BUILD_TIMEOUT)
+            deck, photos, data, pdf = await asyncio.wait_for(build(), BUILD_TIMEOUT)
             slides_total = 1 + len(deck["slides"]) + int(bool(deck["quiz"]))
             got = sum(p is not None for p in photos)
+            if pdf:
+                await message.answer_document(
+                    BufferedInputFile(pdf, filename=file_name(deck["title"])[:-5] + ".pdf"),
+                    caption="PDF для просмотра: открывается сразу")
             await message.answer_document(
                 BufferedInputFile(data, filename=file_name(deck["title"])),
                 caption=f"{deck['title']}\nСлайдов: {slides_total} · фото: {got}")
