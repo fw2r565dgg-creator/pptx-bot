@@ -33,12 +33,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pptx-bot")
 
-MODEL_NAME = "gemini-3.5-flash-lite"
-MODEL_CANDIDATES = [
-    MODEL_NAME,
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-]
+MODEL_NAME = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+MODEL_CANDIDATES = [m.strip() for m in [MODEL_NAME] if m.strip()]
 
 DEFAULT_SLIDES = 6
 DEFAULT_LANG = "ru"
@@ -695,7 +691,7 @@ async def attach_images_to_slides(
         ]
 
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "pptx-telegram-bot/2.2 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
+    headers = {"User-Agent": "pptx-telegram-bot/2.3 (https://github.com/fw2r565dgg-creator/pptx-bot)"}
     enriched: list[dict] = []
     images_added = 0
     limit_images = max(1, min(10, (max_images * 2 + 2) // 3))
@@ -1033,6 +1029,9 @@ def _call_gemini_with_retries(client: genai.Client, prompt: str, temperature: fl
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
+                if "404" in msg or "NOT_FOUND" in msg:
+                    logger.error("Gemini model %s returned 404 NOT_FOUND; skipping retries", model_id)
+                    break
                 transient = any(code in msg for code in ("503", "429", "UNAVAILABLE", "overloaded"))
                 logger.warning("Gemini call failed (model=%s, attempt=%d): %s", model_id, attempt + 1, exc)
                 if not transient:
@@ -1356,8 +1355,17 @@ async def main() -> None:
             return
 
         if mode == "lang":
+            if len(raw_text) > 40 or "\n" in raw_text or ":" in raw_text or "детал" in raw_text.lower():
+                await message.answer(
+                    "Похоже, это детали, а не язык. Напиши коротко название языка (например: Немецкий или Deutsch)."
+                )
+                return
             low = raw_text.lower()
-            mapped = {"украинский": "uk", "українська": "uk", "uk": "uk", "русский": "ru", "ru": "ru", "английский": "en", "english": "en", "en": "en"}.get(low)
+            mapped = {
+                "украинский": "uk", "українська": "uk", "uk": "uk",
+                "русский": "ru", "ru": "ru",
+                "английский": "en", "english": "en", "en": "en",
+            }.get(low)
             if mapped:
                 user_languages[uid] = mapped
                 user_custom_languages.pop(uid, None)
@@ -1370,7 +1378,8 @@ async def main() -> None:
             return
 
         if mode == "details":
-            user_details[uid] = raw_text[:700]
+            cleaned_details = re.sub(r"^\s*детал[іиь]\s*[:=-]?\s*", "", raw_text, flags=re.IGNORECASE).strip()
+            user_details[uid] = (cleaned_details or raw_text)[:700]
             awaiting_input.pop(uid, None)
             await message.answer(f"Детали сохранены: {user_details[uid]}\nТеперь отправь тему.", reply_markup=build_controls_keyboard(uid))
             return
