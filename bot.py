@@ -6,6 +6,8 @@
   PIXABAY_API_KEY  - ключ Pixabay для фото (желательно)
   PEXELS_API_KEY   - ключ Pexels (необязательно)
   GEMINI_MODEL     - основная модель (необязательно)
+  GEMINI_THINKING  - глубина размышления: low, medium (по умолчанию), high
+  AI_EDITOR        - 0 выключает ИИ-редактора (на один запрос к Gemini меньше на каждую презентацию)
   GROQ_API_KEY, MISTRAL_API_KEY, OPENROUTER_API_KEY - запасные ИИ (необязательно)
 """
 
@@ -26,16 +28,19 @@ import subprocess
 import sys
 import time
 import unicodedata
-from dataclasses import asdict, dataclass
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest, TelegramUnauthorizedError
+from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
+                                TelegramUnauthorizedError)
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -43,11 +48,13 @@ from aiogram.types import (
 from aiohttp import ClientSession, ClientTimeout, web
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from lxml import etree
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 from pydantic import BaseModel
 
@@ -69,10 +76,17 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "20"
+VERSION = "21"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
-BUILD_TIMEOUT = 300  # секунд на всю сборку
+BUILD_TIMEOUT = 420  # секунд на всю сборку
+TEXT_TIMEOUT = 270   # из них на текст и проверку
+CALL_TIMEOUT = 100   # на один ответ Gemini
+MAX_PARALLEL = 2     # одновременных сборок (на бесплатном хостинге мало памяти)
+MAX_REMEMBERED = 30  # для скольких людей помним последнюю презентацию
+MAX_PHOTO_BYTES = 12_000_000
+EDITOR = (os.getenv("AI_EDITOR") or "1").strip() != "0"  # второй проход: ИИ проверяет текст
+THINKING = (os.getenv("GEMINI_THINKING") or "medium").strip().lower()
 
 LANGS = {
     "uk": {"button": "🇺🇦 Укр", "prompt": "Ukrainian", "quiz": "Контрольні запитання",
@@ -157,8 +171,8 @@ BACKGROUNDS = {
     r"собак|собач|щен|цуцен|\bп[её]с|dog|pupp": ["dog", "paw", "bone", "heart"],
     r"кошк|кошеч|кошен|котик|котят|\bкот(ы|ов|ики)?\b|\bcats?\b|kitten": ["cat", "paw", "yarn", "fish"],
     r"космос|планет|space": ["planet", "rocket", "star"],
-    r"цвет[ыо]|квіт|flower": ["flower", "leaf", "sun"],
-    r"природ|дерев|лес|ліс|nature|tree": ["tree", "leaf", "mountain", "sun"],
+    r"\bцвет[ыо]|квіт|flower": ["flower", "leaf", "sun"],
+    r"природ|дерев|\bлес|\bліс|nature|tree": ["tree", "leaf", "mountain", "sun"],
     r"море|океан|sea|ocean": ["wave", "fish", "drop", "sun"],
     r"спорт|футбол|sport": ["ball", "star", "crown"],
     r"музык|музик|music": ["music", "star", "heart"],
@@ -192,7 +206,12 @@ class Store:
         self.data: dict[int, Settings] = {}
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            self.data = {int(k): Settings(**v) for k, v in raw.items()}
+            known = {f.name for f in fields(Settings)}
+            for k, v in raw.items():  # одна битая запись не стирает настройки остальных
+                try:
+                    self.data[int(k)] = Settings(**{n: x for n, x in v.items() if n in known})
+                except (ValueError, TypeError, AttributeError):
+                    log.warning("Пропускаю повреждённую запись настроек")
         except FileNotFoundError:
             pass
         except Exception:
@@ -280,6 +299,8 @@ class SlideModel(BaseModel):
     bullets: list[str]
     fact: str
     image_query: str
+    layout: str
+    icon: str
 
 
 class QuizItem(BaseModel):
@@ -290,6 +311,7 @@ class QuizItem(BaseModel):
 class DeckModel(BaseModel):
     title: str
     subtitle: str
+    motif: str
     theme: str
     calm_color: str
     calm_style: str
@@ -331,16 +353,19 @@ BACKUPS = (
 )
 
 
-async def ask_backup(prompt: str) -> dict | None:
+async def ask_backup(prompt: str, deadline: float) -> dict | None:
     """Пробует запасные ИИ по очереди. None, если никто не ответил."""
     system = ("Answer with one JSON object only, matching this JSON schema: "
               + json.dumps(DeckModel.model_json_schema()))
-    async with ClientSession(timeout=ClientTimeout(total=90)) as session:
+    async with ClientSession() as session:
         for env, url, models in BACKUPS:
             key = (os.getenv(env) or "").strip()
             if not key:
                 continue
             for model in models:
+                left = deadline - time.monotonic()
+                if left < 5:
+                    return None
                 body = {"model": model, "response_format": {"type": "json_object"},
                         "messages": [{"role": "system", "content": system},
                                      {"role": "user", "content": prompt}]}
@@ -349,7 +374,7 @@ async def ask_backup(prompt: str) -> dict | None:
                     if "gpt-oss" in model:
                         body["reasoning_effort"] = "low"
                 try:
-                    async with session.post(url, json=body,
+                    async with session.post(url, json=body, timeout=ClientTimeout(total=min(90, left)),
                                             headers={"Authorization": f"Bearer {key}"}) as r:
                         if r.status != 200:
                             log.warning("%s ответил %s: %s", model, r.status, (await r.text())[:300])
@@ -368,10 +393,12 @@ class Gemini:
     def __init__(self, api_key: str) -> None:
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
         self.sem = asyncio.Semaphore(2)
+        self.cooldown: dict[str, float] = {}  # модель → когда её можно пробовать снова
 
     async def discover(self) -> None:
         """Добавляет доступные модели в КОНЕЦ списка: запас, если старые отключат."""
-        skip = ("image", "tts", "audio", "live", "embedding", "preview", "omni", "robotics", "computer")
+        skip = ("image", "tts", "audio", "live", "embedding", "preview", "omni", "robotics", "computer",
+                "transcribe", "translate", "decision")
         try:
             found = []
             async for m in await self.client.aio.models.list():
@@ -387,62 +414,94 @@ class Gemini:
             log.warning("Не удалось получить список моделей: %s", type(exc).__name__)
 
     async def pick_photos(self, topic: str, queries: list[str], options: list[list[bytes]]) -> list[int]:
-        """Выбирает номер подходящего фото для каждого слайда. Не вышло: останется первое."""
-        parts = [f"Presentation topic: {topic!r}. For each slide choose the candidate photo that fits best "
-                 "(no unrelated gadgets, screens, ads or big text). "
+        """Номер лучшего фото для каждого слайда, -1 если не подходит ни одно. Не вышло: останется первое."""
+        parts = [f"Presentation topic: {topic!r}. For each slide choose the candidate photo that shows the subject "
+                 "best (sharp, clear main object, no unrelated gadgets, screens, ads, watermarks or big text). "
+                 "If every candidate is clearly unrelated to the slide, answer -1 for that slide. "
                  'Return JSON {"choices": [candidate number for each slide, in order]}.']
-        for n, (query, photos) in enumerate(zip(queries, options), 1):
-            parts.append(f"Slide {n}: {query}")
-            for k, photo in enumerate(photos):
-                small = io.BytesIO()
-                with Image.open(io.BytesIO(photo)) as img:
-                    img.resize((230, 200)).save(small, "JPEG", quality=70)
-                parts += [f"candidate {k}:",
-                          types.Part.from_bytes(data=small.getvalue(), mime_type="image/jpeg")]
         config = types.GenerateContentConfig(response_mime_type="application/json")
-        for model in MODELS[:2]:
-            try:
-                async with self.sem:
-                    resp = await asyncio.wait_for(self.client.aio.models.generate_content(
-                        model=model, contents=parts, config=config), 25)
-                picks = parse_json(resp.text or "").get("choices") or []
-                return [p if isinstance(p, int) else 0 for p in picks]
-            except Exception as exc:
-                log.warning("Выбор фото (%s): %s", model, type(exc).__name__)
+        try:
+            for n, (query, photos) in enumerate(zip(queries, options), 1):
+                parts.append(f"Slide {n}: {query}")
+                for k, photo in enumerate(photos):
+                    small = io.BytesIO()
+                    with Image.open(io.BytesIO(photo)) as img:
+                        img.resize((230, 200)).save(small, "JPEG", quality=70)
+                    parts += [f"candidate {k}:",
+                              types.Part.from_bytes(data=small.getvalue(), mime_type="image/jpeg")]
+            ready = [m for m in MODELS if self.cooldown.get(m, 0) <= time.monotonic()]
+            for model in (ready or MODELS)[:2]:
+                try:
+                    async with self.sem:
+                        resp = await asyncio.wait_for(self.client.aio.models.generate_content(
+                            model=model, contents=parts, config=config), 25)
+                    picks = parse_json(resp.text or "").get("choices") or []
+                    return [p if isinstance(p, int) else 0 for p in picks]
+                except Exception as exc:
+                    log.warning("Выбор фото (%s): %s", model, type(exc).__name__)
+        except Exception as exc:  # выбор фото не должен ронять всю презентацию
+            log.warning("Выбор фото: %s", type(exc).__name__)
         return []
 
-    async def ask(self, prompt: str) -> dict:
+    async def ask(self, prompt: str, deadline: float) -> dict:
         try:
-            return await self.ask_gemini(prompt)
+            return await self.ask_gemini(prompt, deadline)
         except UserError:
-            result = await ask_backup(prompt)
+            result = await ask_backup(prompt, deadline)
             if result is None:
                 raise
             return result
 
-    async def ask_gemini(self, prompt: str) -> dict:
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=DeckModel,
-            max_output_tokens=32768,
-        )
+    @staticmethod
+    def config(thinking: bool) -> types.GenerateContentConfig:
+        options = {"response_mime_type": "application/json", "response_schema": DeckModel,
+                   "max_output_tokens": 32768}
+        if thinking and THINKING:
+            try:  # в старых версиях google-genai этого параметра нет
+                options["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)
+            except Exception:
+                pass
+        return types.GenerateContentConfig(**options)
+
+    async def ask_gemini(self, prompt: str, deadline: float) -> dict:
         errors: list[str] = []
-        for model in MODELS:
+        ready = [m for m in MODELS if self.cooldown.get(m, 0) <= time.monotonic()]
+        for model in ready or list(MODELS):  # если отдыхают все, всё равно пробуем
+            thinking = True
             for attempt in range(2):
+                left = deadline - time.monotonic()
+                if left < 5:
+                    raise UserError("Gemini отвечает слишком долго. Попробуй ещё раз или меньше слайдов.")
                 try:
                     async with self.sem:
-                        resp = await self.client.aio.models.generate_content(
-                            model=model, contents=prompt, config=config)
-                    return parse_json(resp.text or "")
+                        resp = await asyncio.wait_for(self.client.aio.models.generate_content(
+                            model=model, contents=prompt, config=self.config(thinking)),
+                            min(CALL_TIMEOUT, left))
+                    data = parse_json(resp.text or "")
+                    if not normalize_slides(data):
+                        raise ValueError("в ответе нет слайдов")
+                    return data
                 except Exception as exc:
-                    text = str(exc)
+                    text = f"{type(exc).__name__}: {exc}"
+                    code = getattr(exc, "code", None)
                     log.warning("Gemini %s, попытка %d: %s", model, attempt + 1, text[:300])
-                    errors.append(text)
+                    errors.append(f"{code} {text}")
                     if "API_KEY_INVALID" in text or "API key not valid" in text:
                         raise UserError("Ключ Gemini не работает. Проверь GEMINI_API_KEY.") from exc
-                    if "403" in text or "404" in text or "429" in text:
-                        break  # сразу следующая модель
-                    await asyncio.sleep(2 * (attempt + 1))
+                    if code == 400 and "thinking" in text.lower():
+                        thinking = False
+                        continue
+                    pause = {403: 3600, 404: 3600, 429: 90}.get(code)
+                    if isinstance(exc, asyncio.TimeoutError):
+                        pause = 60
+                    if pause:  # не долбим модель, которая сейчас не ответит
+                        self.cooldown[model] = time.monotonic() + pause
+                        break
+                    if attempt:
+                        if code in (500, 503):
+                            self.cooldown[model] = time.monotonic() + 45
+                    else:
+                        await asyncio.sleep(2)
         joined = " ".join(errors)
         if "429" in joined:
             raise UserError("Закончился лимит запросов Gemini. Подожди несколько минут или до завтра.")
@@ -451,31 +510,238 @@ class Gemini:
         raise UserError("Gemini не смог ответить. Подробности в логах сервера.")
 
 
+# ───────────────────────── Обработка текста ─────────────────────────
+# Три ступени: 1) чистка мусора от ИИ, 2) типографика, 3) проверка правил (lint).
+# Всё, что находит проверка, уходит ИИ-редактору на исправление.
+
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
+# латинские буквы, неотличимые на вид от кириллических
+LOOKALIKES = str.maketrans("aceopxyABCEHKMOPTX", "асеорхуАВСЕНКМОРТХ")
+LAYOUTS = ("photo", "steps", "cards", "text")
+
+
+def scrub(value) -> str:
+    """Убирает управляющие символы, эмодзи, markdown и лишние пробелы."""
+    text = unicodedata.normalize("NFC", str(value or ""))
+    text = EMOJI.sub("", CONTROL_CHARS.sub("", text))
+    text = re.sub(r"\[([^\]]+)\]\(https?://[^)]*\)", r"\1", text)
+    text = text.replace("**", "").replace("`", "")
+    text = re.sub(r"^\s*#{1,6}\s+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def clean(value, limit: int) -> str:
-    text = re.sub(r"\s+", " ", str(value or "").replace("**", "")).strip()
+    """Чистит и при нужде сокращает: сначала по концу предложения, а не посреди мысли."""
+    text = scrub(value)
     if len(text) <= limit:
         return text
-    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
+    ends = [m.end() for m in re.finditer(r"[.!?。！？](?=\s)", text) if m.end() <= limit]
+    if ends and ends[-1] >= limit * 0.4:
+        return text[:ends[-1]]
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:—–- ") + "…"
+
+
+def fix_lookalikes(text: str) -> str:
+    """«сущеcтвует» с латинской c → всё кириллицей."""
+    def fix(match):
+        word = match[0]
+        latin = re.findall(r"[A-Za-z]", word)
+        if latin and len(word) - len(latin) > len(latin) and all(ch.translate(LOOKALIKES) != ch for ch in latin):
+            return word.translate(LOOKALIKES)
+        return word
+    return re.sub(r"[A-Za-zА-Яа-яЁёІіЇїЄєҐґ]+", fix, text)
+
+
+def typography(text: str, lang: str) -> str:
+    """Пробелы у знаков, тире, кавычки-ёлочки."""
+    if lang not in LANGS:  # в других языках свои правила, не трогаем
+        return text
+    text = re.sub(r"\s+([,;:!?…])|\s+(\.)(?=\s|$)", lambda m: m[1] or m[2], text)
+    text = re.sub(r"\.{3,}", "…", text)
+    text = re.sub(r"([,;:])\1+", r"\1", text)
+    text = re.sub(r"(?<!\d) (?:-|--) (?!\d)", " — " if lang != "en" else " – ", text)
+    if lang != "en":
+        text = fix_lookalikes(text)
+        text = re.sub(r'"([^"]+)"|“([^”]+)”|„([^“”]+)[“”]', lambda m: f"«{m[1] or m[2] or m[3]}»", text)
+    return text
+
+
+def capitalize(text: str) -> str:
+    first = text.split(" ", 1)[0]
+    if first and first[0].islower() and first[1:] == first[1:].lower():  # iPhone и pH не трогаем
+        return text[0].upper() + text[1:]
+    return text
+
+
+def as_sentence(text: str, lang: str) -> str:
+    text = capitalize(typography(text, lang).rstrip(" ,;:—–-"))
+    if len(text.split()) > 3 and not re.search(r"[.!?…。！？؟][»\"”’)]*$", text):
+        text += "."
+    return text
+
+
+def as_heading(text: str, lang: str) -> str:
+    return capitalize(typography(text, lang).rstrip(" .,;:—–-"))
 
 
 def normalize_slides(data: dict) -> list[dict]:
     result = []
-    for s in data.get("slides") or []:
+    raw = data.get("slides") if isinstance(data, dict) else None
+    for s in raw if isinstance(raw, list) else []:
         if not isinstance(s, dict):
             continue
-        bullets = [clean(re.sub(r"^\s*(?:[•\-*]|\d+[.)])\s+", "", str(b)), 190)
-                   for b in s.get("bullets") or []]
+        items = s.get("bullets") or []
+        if isinstance(items, str):  # некоторые модели присылают пункты одной строкой
+            items = re.split(r"\n+|\s*•\s*", items)
+        if not isinstance(items, list):
+            continue
+        bullets = [clean(re.sub(r"^\s*(?:[•\-*]\s+|\d+[.)]\s+)", "", str(b)), 260) for b in items]
         bullets = [b for b in bullets if b][:5]
         if not bullets:
             continue  # пустой слайд лучше запросить заново, чем показать заглушку
+        layout = str(s.get("layout") or "").lower()
+        icon = str(s.get("icon") or "").lower()
         result.append({
             "heading": clean(s.get("heading"), 90),
-            "lead": clean(s.get("lead"), 180),
+            "lead": clean(s.get("lead"), 220),
             "bullets": bullets,
-            "fact": clean(s.get("fact"), 190),
+            "fact": clean(s.get("fact"), 230),
             "image_query": clean(s.get("image_query"), 60),
+            "layout": layout if layout in LAYOUTS else "photo",
+            "icon": icon if icon in ICONS else "",
         })
     return result
+
+
+def normalize_quiz(data: dict) -> list[dict]:
+    raw = data.get("quiz")
+    result = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and clean(item.get("question"), 180):
+            result.append({"question": clean(item["question"], 180), "answer": clean(item.get("answer"), 180)})
+    return result[:4]
+
+
+def fit_count(slides: list[dict], count: int) -> list[dict]:
+    """Лишние слайды убираем из середины, чтобы не потерять вывод."""
+    if len(slides) <= count:
+        return slides
+    return slides[:count - 1] + slides[-1:] if count >= 2 else slides[:count]
+
+
+# ── проверка правил ──
+
+# пунктов минимум, пунктов максимум, слов в пункте максимум
+TEXT_RULES = {"kids": (2, 3, 12), "school": (3, 4, 18), "work": (3, 4, 19), "": (3, 4, 23)}
+FILLERS = (r"игра\w+ (очень )?(важн|огромн|ключев)\w+ роль|в современном мире|в наше время|с давних врем[её]н|"
+           r"как известно|ни для кого не секрет|трудно переоценить|у сучасному світі|в наш час|з давніх часів|"
+           r"відіграє (дуже )?(важливу|велику|ключову) роль|важко переоцінити|як відомо|"
+           r"plays? an? (very )?(important|key|crucial|vital) role|in today'?s world|since ancient times|"
+           r"it is (well )?known that|needless to say")
+DANGLING = (r"(?:…|[,:;—–-]|(?<!\w)(и|а|но|или|что|чтобы|в|на|с|к|по|для|из|та|і|або|що|щоб|з|до|"
+            r"and|or|the|of|to|with|a|an))\s*\.?$")
+
+
+def word_count(text: str) -> int:
+    asian = sum(unicodedata.east_asian_width(ch) in "WF" for ch in text)
+    rest = "".join(" " if unicodedata.east_asian_width(ch) in "WF" else ch for ch in text)
+    return len(re.findall(r"\w+(?:[-’'.,]\w+)*", rest)) + asian // 2
+
+
+def too_similar(a: str, b: str) -> bool:
+    """Одна и та же мысль разными словами: сравниваем начала значимых слов."""
+    x, y = ({w[:5] for w in re.findall(r"\w{4,}", t.lower())} for t in (a, b))
+    return min(len(x), len(y)) >= 3 and len(x & y) / len(x | y) >= 0.6
+
+
+def wrong_language(text: str, lang: str) -> str:
+    if lang == "ru" and re.search(r"[іїєґ]", text, re.I):
+        return "contains Ukrainian letters"
+    if lang == "uk" and re.search(r"[ыэъё]", text, re.I):
+        return "contains Russian letters"
+    letters = re.findall(r"[^\W\d_]", text)
+    if lang in ("ru", "uk") and len(letters) > 20 and sum(c.isascii() for c in letters) > len(letters) * 0.6:
+        return "is not translated"
+    if lang == "en" and len(re.findall(r"[а-яёіїєґ]", text, re.I)) > 2:
+        return "is not in English"
+    return ""
+
+
+def lint(data: dict, lang: str, audience: str, count: int, facts: bool, quiz_on: bool) -> list[str]:
+    """Список проблем в тексте. Пустой список = все правила соблюдены."""
+    low_n, high_n, max_words = TEXT_RULES[audience]
+    slides = data.get("slides") or []
+    problems = []
+    if len(slides) != count:
+        problems.append(f"there are {len(slides)} slides, there must be exactly {count}")
+    title = str(data.get("title") or "")
+    if not title or len(title) > 80:
+        problems.append("title: must be present and at most 80 characters")
+    said: list[tuple[str, str]] = []  # уже сказанное: (где, текст)
+    headings: set[str] = set()
+    for n, s in enumerate(slides, 1):
+        where = f"slide {n}"
+        heading = s["heading"].lower()
+        if 1 < n < len(slides):
+            if not heading or word_count(heading) > 8:
+                problems.append(f"{where}: heading must be present, at most 7 words")
+            if heading in headings:
+                problems.append(f"{where}: heading repeats an earlier slide")
+            headings.add(heading)
+        if not s["lead"]:
+            problems.append(f"{where}: lead sentence is missing")
+        elif word_count(s["lead"]) > 28:
+            problems.append(f"{where}: lead is longer than 25 words")
+        if not low_n <= len(s["bullets"]) <= high_n:
+            problems.append(f"{where}: needs {low_n}-{high_n} bullets, has {len(s['bullets'])}")
+        texts = [("lead", s["lead"])] + [(f"bullet {i}", b) for i, b in enumerate(s["bullets"], 1)]
+        if facts:
+            if not s["fact"]:
+                problems.append(f"{where}: fact is missing")
+            texts.append(("fact", s["fact"]))
+        for name, text in texts:
+            if not text:
+                continue
+            place = f"{where}, {name}"
+            limit = 12 if s["layout"] == "cards" and name.startswith("bullet") else max_words
+            if name.startswith("bullet") and word_count(text) > limit:
+                problems.append(f"{place}: {word_count(text)} words, maximum is {limit}")
+            if re.search(DANGLING, text.lower()):
+                problems.append(f"{place}: sentence is unfinished")
+            if re.search(FILLERS, text.lower()):
+                problems.append(f"{place}: empty cliché, replace it with concrete information")
+            if wrong_language(text, lang):
+                problems.append(f"{place}: {wrong_language(text, lang)}")
+            # вывод по смыслу повторяет основную часть, поэтому для него повторы ищем только внутри слайда
+            pool = [x for x in said if n < len(slides) or x[0].startswith(where + ",")]
+            twin = next((w for w, other in pool if too_similar(text, other)), "")
+            if twin:
+                problems.append(f"{place}: repeats the idea of {twin}")
+            said.append((place, text))
+    if quiz_on:
+        quiz = data.get("quiz") or []
+        if len(quiz) != 4:
+            problems.append("quiz: there must be exactly 4 questions")
+        for i, q in enumerate(quiz, 1):
+            if not q["answer"]:
+                problems.append(f"quiz question {i}: answer is missing")
+    return problems
+
+
+def polish(data: dict, lang: str) -> dict:
+    """Финальная чистовая обработка всех строк презентации."""
+    data["title"] = as_heading(clean(data.get("title"), 100), lang)
+    data["subtitle"] = as_heading(clean(data.get("subtitle"), 160), lang)
+    for s in data["slides"]:
+        s["heading"] = as_heading(s["heading"], lang)
+        for key in ("lead", "fact"):
+            s[key] = as_sentence(s[key], lang) if s[key] else ""
+        s["bullets"] = [as_sentence(b, lang) for b in s["bullets"]]
+    for q in data.get("quiz") or []:
+        q["question"] = capitalize(typography(q["question"], lang))
+        q["answer"] = capitalize(typography(q["answer"], lang))
+    return data
 
 
 def wants_quiz(details: str, topic: str = "") -> bool:
@@ -510,7 +776,7 @@ AUDIENCES = (
     ("kids", r"для\s+(маленьк|малюк|малыш|малят|діточ|діток|деток|дітей|детей|дошкіл|дошколь|"
              r"перш\w+\s+клас|перв\w+\s+класс|[1-4][\s-]*(го\s+|х\s+)?клас)|садоч|детск\w+\s+сад|for (little )?kids"),
     ("work", r"для\s+(роботи|работы|офіс|офис)|на\s+(роботу|работу|роботі|работе)\b|нарад|совещани|for work"),
-    ("school", r"школ|шкіл|урок|\bклас(с)?(і|у|е|а|и|ы|ом|ів|ов)?\b|універ|универ|інститут|институт|коледж|колледж|school"),
+    ("school", r"школ|шкіл|\bурок|\bклас(с)?(і|у|е|а|и|ы|ом|ів|ов)?\b|універ|универ|інститут|институт|коледж|колледж|school"),
 )
 AUDIENCE_PROMPTS = {
     "kids": "Little children. Very simple words, warm and playful tone, 2-3 bullets per slide, "
@@ -537,12 +803,58 @@ def wants_background(details: str) -> bool:
 
 
 # ── зміни в готовій презентації ──
-CHANGE_WORDS = (r"^\s*(поменя|помін|измени|зміни|передела|перероби|переделай|исправ|виправ|добав|додай|дописа|"
-                r"допиши|убери|прибери|удали|видали|замени|заміни|сократи|скороти|change|add|remove|replace|"
-                r"(сделай|зроби)(?!\s+(\w+\s+)?презентац))")
+# однозначные просьбы изменить (целым словом, чтобы тема «Добавки в еде» не считалась правкой)
+CHANGE_CLEAR = (r"(поменяй(те)?|поміняй(те)?|измени(те)?|переделай(те)?|перероби(ти)?|переробіть|перепиши(те)?|"
+                r"исправь(те)?|виправ(те|ити)?|виправи|добавь(те)?|добавить|додай(те)?|допиши(те)?|убери(те)?|"
+                r"прибери|приберіть|удали(те)?|видали(ти)?|видаліть|замени(те)?|заміни(ти)?|замініть|"
+                r"сократи(те)?|скороти(ти)?|скоротіть)(?!\w)")
+# слова, которые бывают и темой («Зміни клімату»): нужна ещё деталь презентации
+CHANGE_MAYBE = r"(зміни(ти)?|змініть|change|fix|add|remove|replace|сделай(те)?|зроби(ть)?)(?!\w)"
+DECK_WORDS = (r"(слайд|slide|фото|картин|зображ|изображ|фон|цвет|колір|кольор|текст|заголов|назв|титул|вывод|"
+              r"висновок|вступ|введени|вопрос|запитан|питан|тест|викторин|вікторин|quiz|question|факт|fact|"
+              r"спасибо|дякую|рисун|малюн|шрифт|стиль|дизайн|photo|image|colou?r|background|title|text)")
+ADJUSTMENTS = (r"(по)?(короч|коротш|прощ|простіш|ярч|яскравіш|светле|світліш|темне|темніш|интересне|цікавіш|"
+               r"подробне|детальніш|серь[её]зне|серйозніш|красивее|гарніш|shorter|simpler|brighter|darker|more about)")
+
+
+def is_change(text: str) -> bool:
+    low = re.sub(r"^(а |и |ну |та )?((пожалуйста|будь ласка|please)[, ]+)?", "", text.lower().strip())
+    if re.match(CHANGE_CLEAR, low):
+        return True
+    match = re.match(CHANGE_MAYBE, low)
+    if not match:
+        return False
+    rest = low[match.end():]
+    if re.match(r"\s+(мне\s+|мені\s+)?(\w+\s+)?(презентац|доклад|доповід)", rest):
+        return bool(re.search(ADJUSTMENTS, rest)) and not re.search(r"\b(про|на тему)\b", rest)
+    if re.search(r"\d+\s*слайд\w*\s+(про|о|об)\b", rest):  # «сделай 10 слайдов про котов» = новая тема
+        return False
+    return bool(re.match(rf"\s+(\w+\s+){{0,2}}{DECK_WORDS}", rest)
+                or re.match(rf"\s+(\w+\s+){{0,2}}{ADJUSTMENTS}", rest))
+
+
 TOPICS_OF_WISH = (r"факт", r"вопрос|запитан|питан|тест|вікторин|викторин", r"спасибо|дякую|подяк",
                   r"ответ|відповід", r"голуб|блакит|син(ий|яя|юю|ій)|бордо|фиолет|фіолет|бирюз|бірюз|коричн|бежев|тёмн|темн|зел[её]н|розов|рожев|оранж|тепл|светл|світл|ярк|яскрав",
                   r"фон|малюнк|рисунк", r"школ|клас|робот|работ|деток|діток|дітей|детей")
+
+NUMBER_WORDS = {"один": 1, "одну": 1, "одне": 1, "два": 2, "две": 2, "дві": 2, "три": 3, "четыре": 4, "чотири": 4}
+AMOUNT = r"(\d{1,2}|" + "|".join(NUMBER_WORDS) + ")"
+
+
+def slide_count_after(change: str, count: int) -> int | None:
+    """Сколько слайдов просят после правки. None: про количество не говорили."""
+    low = change.lower()
+    for pattern, sign in ((r"(добав\w*|додай\w*|add)", 1), (r"(убери\w*|прибери\w*|удали\w*|видали\w*|remove)", -1)):
+        found = re.search(rf"{pattern}\s+(?:(?:ещ[её]|ще|another)\s+)?(?:{AMOUNT}\s+)?(?:\w+\s+)?(слайд|slide)",
+                          low)
+        if found:
+            amount = found[2]
+            return count + sign * (NUMBER_WORDS.get(amount) or int(amount) if amount else 1)
+    # «сделай 8 слайдов» — это количество, а «переделай 3 слайд» — номер слайда
+    total = (re.search(r"(?<!\w)(\d{1,2})\s*(слайдов|слайдів|slides)", low)
+             or re.search(r"(?<!\w)(?:всего|всього|до|разом|нужно|треба|сделай|зроби|make it)\s+"
+                          r"(\d{1,2})\s*(слайд[аиі]\b|slides)", low))
+    return int(total[1]) if total else None
 
 
 def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
@@ -556,19 +868,13 @@ def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
     parts = [part for part in old_parts if part and not any(
         re.search(t, part.lower()) and re.search(t, new.lower()) for t in TOPICS_OF_WISH)]
     details = " | ".join([new] + parts)[:MAX_DETAILS_LEN]
-    number = re.search(r"(\d{1,2})\s*(слайд|slide)", change, flags=re.I)
-    if number:
-        count = int(number.group(1))
-    else:
-        low = change.lower()
-        if re.search(r"(добав|додай|add)[^.,;]*(слайд|slide)", low):
-            count += 1
-        elif re.search(r"(убери|прибери|удали|видали|remove)[^.,;]*(слайд|slide)", low):
-            count -= 1
-        else:  # новий слайд із фактами чи питаннями не забирає місце в основної частини
-            old = " | ".join(part for part in old_details.split(" | ") if part)
-            count += int(facts_mode(details) == "end") - int(facts_mode(old) == "end")
-            count += int(wants_quiz(details)) - int(wants_quiz(old))
+    asked = slide_count_after(change, count)
+    if asked is not None:
+        count = asked
+    else:  # новий слайд із фактами чи питаннями не забирає місце в основної частини
+        old = " | ".join(part for part in old_details.split(" | ") if part)
+        count += int(facts_mode(details) == "end") - int(facts_mode(old) == "end")
+        count += int(wants_quiz(details)) - int(wants_quiz(old))
     return details, max(MIN_SLIDES, min(MAX_SLIDES, count))
 
 
@@ -589,14 +895,16 @@ def facts_mode(details: str) -> str:
 
 def build_prompt(topic: str, count: int, lang: str, details: str, quiz: bool,
                  background: str, mood: str, facts: bool = False) -> str:
-    return f"""You write school-quality, engaging presentations.
+    return f"""You are an experienced author and art director of school-quality, engaging presentations.
 Topic (may be written in any language, may contain typos): {json.dumps(topic, ensure_ascii=False)}
 Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
 
+First plan the whole story and its look, then write.
 Write ALL visible text in {lang}. Translate the topic if needed and give it a natural title.
 If the topic contains a false premise, correct it instead of repeating it.
 Return JSON with:
 - title, subtitle
+- motif: the one visual idea that ties all slides together (max 10 words); keep icons, colour and image_query consistent with it
 - theme: one of {", ".join(THEMES)} (fit the topic)
 - calm_color: a muted dark accent colour as hex RRGGBB that best matches the mood of THIS topic
   (any hue: blue, terracotta, purple, burgundy, ochre, teal, green...; do not default to green)
@@ -608,10 +916,15 @@ Return JSON with:
 - background_query: 1-3 ENGLISH words for the requested background, or empty
 - photo_mood: ONE English word for the requested photo mood {json.dumps(mood or "none", ensure_ascii=False)}, or empty
 - slides: EXACTLY {count} slides in a strict order: the FIRST is the introduction (what the topic is and why it matters),
-  the middle ones are the main part in logical order, the LAST is the conclusion: its bullets sum up what we learned
-  from the main part, with no new information. Never put anything after the conclusion.
-  Each: heading (max 7 words), lead (1 sentence), bullets (3-4 full informative sentences, max 20 words each),
-  fact ({"1 surprising true fact, max 22 words" if facts else "empty string, no facts anywhere"}), image_query (2-3 ENGLISH words for a stock photo search).
+  the middle ones are the main part in logical order from simple to complex, the LAST is the conclusion: its bullets sum
+  up what we learned from the main part, with no new information. Never put anything after the conclusion.
+  Each: heading (max 7 words, specific), lead (1 sentence), bullets (3-4 full informative sentences, max 20 words each),
+  fact ({"1 surprising true fact, max 22 words" if facts else "empty string, no facts anywhere"}),
+  image_query (2-3 ENGLISH words for a stock photo search),
+  layout: how to show this slide: "photo" (default, bullets beside a photo), "steps" (a process, sequence or
+  chronology), "cards" (3 short parallel items of at most 12 words each, good for the conclusion). Use "steps" and
+  "cards" for at most one third of the slides,
+  icon: one name from the drawings list that matches this slide.
 - quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list"}
 - quiz_heading, fact_label, answers_label, thanks: short labels in {lang}.
 - intro_label ("Introduction"), conclusion_label ("Conclusion: what we learned"), facts_label ("Fun facts"), in {lang}.
@@ -621,41 +934,102 @@ image_query rules: show the OBJECT or PLACE the slide is about (for example "foo
 "game controller desk"). Never ask for portraits or random people. For the introduction and conclusion
 use the main subjects of the presentation, not words like "hobby" or "summary".
 Avoid empty general phrases: on every main slide at least one bullet gives a concrete, everyday example.
+Every sentence adds something new: never repeat an idea on another slide.
 image_query must name things a camera can see, never abstract words like "management" or "strategy".
 Do not overstate effects: write that something often helps, not that it always does.
 The conclusion sums up briefly in new words instead of copying earlier bullets.
 For feelings or other abstract topics, image_query names calm scenes (forest path, notebook pen, sunrise),
 never laptops or phones unless the slide is about them.
-Use only facts you are sure about. No markdown. Pictures and layout are handled by the program,
+Use only facts you are sure about. No markdown, no emoji. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
+
+
+def build_review_prompt(draft: dict, problems: list[str], lang: str, topic: str, details: str,
+                        audience: str, revision: bool) -> str:
+    found = "\n".join(f"- {p}" for p in problems[:40]) or "- none"
+    task = ("This is a revision of a presentation the user has already seen. Fix ONLY the problems listed below "
+            "and keep every other string word for word." if revision else
+            "Rewrite whatever is weak so that the text is flawless. Check every sentence:")
+    return f"""You are a strict chief editor and fact checker. Below is a draft presentation in {lang} as JSON.
+Topic: {json.dumps(topic, ensure_ascii=False)}
+Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
+{task}
+1. Facts: correct or delete anything false, doubtful or exaggerated. Never invent numbers, dates, names or quotes;
+   when unsure, replace with a safer well-known statement.
+2. Language: natural literate {lang}; grammar, spelling, punctuation, agreement; no word-for-word translation.
+3. Content: concrete, no filler, no idea repeated between slides, one consistent terminology.
+4. Logic: introduction, main part from simple to complex, conclusion that only sums up; each heading matches its slide.
+5. Audience: {AUDIENCE_PROMPTS[audience]}
+6. Quiz questions are answerable from the slides and the answers are correct.
+Automatic checks found these problems, fix every one:
+{found}
+Return the whole JSON with the same fields and exactly {len(draft["slides"])} slides. Keep layout and icon values.
+Draft:
+{json.dumps(draft, ensure_ascii=False)}"""
+
+
+def merge_review(draft: dict, edited: dict) -> dict | None:
+    """Берём у редактора только тексты: оформление остаётся от автора. None = правка негодная."""
+    slides = normalize_slides(edited)
+    if len(slides) != len(draft["slides"]):
+        return None
+    result = dict(draft)
+    for key in ("title", "subtitle"):
+        result[key] = clean(edited.get(key), 160) or draft.get(key)
+    for new, old in zip(slides, draft["slides"]):
+        new["layout"], new["icon"] = old["layout"], old["icon"]
+        for key in ("heading", "lead", "fact", "image_query"):
+            new[key] = new[key] or old[key]
+    result["slides"] = slides
+    quiz = normalize_quiz(edited)
+    result["quiz"] = quiz if len(quiz) >= len(draft.get("quiz") or []) else draft.get("quiz")
+    return result
+
+
+# что из прошлой версии сохраняем при правке, чтобы оформление не «прыгало»
+DESIGN_KEYS = ("theme", "calm_color", "calm_style", "icons", "motif")
 
 
 async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, details: str,
                         background: str = "", mood: str = "", color: str = "",
-                        previous: str = "", change: str = "") -> dict:
+                        previous: str = "", change: str = "", progress=None) -> dict:
     lang = lang_info(lang_code)
+    deadline = time.monotonic() + TEXT_TIMEOUT
     quiz_on = total >= 3 and wants_quiz(details, topic)
     facts = facts_mode(details)
     # минус титульный и слайды в конце; вступление, основная часть и вывод есть всегда
     answers_on = quiz_on and wants_answers(details)
     count = max(total - 1 - int(quiz_on) - int(answers_on) - int(facts == "end"), min(3, total - 1))
+    audience = find_audience(topic + " | " + details)
+
+    async def stage(text: str) -> None:
+        if progress:
+            await progress(text)
 
     mood = mood or find_mood(details)
     prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on,
                           background, MOODS[mood][1] if mood in MOODS else mood, bool(facts))
+    old: dict = {}
     if change:
+        try:
+            old = json.loads(previous)
+        except ValueError:
+            old = {}
         prompt += f"""
 This is a REVISION of an existing presentation. Previous version: {previous}
 The user now asks: {json.dumps(change, ensure_ascii=False)}
+Slide numbers in the request count the title slide as slide 1, so "slide 3" is the 2nd item of slides.
 Apply exactly this change and include any information the user gives about it. Keep all other titles,
-sentences, image_query values, calm_color and calm_style word for word."""
-    data = await gemini.ask(prompt)
+sentences, image_query, layout and icon values word for word."""
+
+    await stage("✍️ Пишу план и текст…")
+    data = await gemini.ask(prompt, deadline)
     slides = normalize_slides(data)
 
     if len(slides) < count:  # одна повторная попытка, и берём лучший вариант
         log.info("Получено %d слайдов из %d, прошу ещё раз", len(slides), count)
         try:
-            second = await gemini.ask(prompt)
+            second = await gemini.ask(prompt, deadline)
         except UserError:
             if not slides:
                 raise
@@ -666,11 +1040,32 @@ sentences, image_query values, calm_color and calm_style word for word."""
     if not slides:
         raise UserError("Gemini вернул пустой ответ. Попробуй сформулировать тему по-другому.")
 
-    quiz = []
-    if quiz_on:
-        for item in data.get("quiz") or []:
-            if isinstance(item, dict) and clean(item.get("question"), 160):
-                quiz.append({"question": clean(item["question"], 160), "answer": clean(item.get("answer"), 160)})
+    data = dict(data, slides=fit_count(slides, count), quiz=normalize_quiz(data) if quiz_on else [])
+    if change and not re.search(r"цвет|колір|кольор|фон|стил|тем[уаи]|дизайн|рисун|малюн|colou?r|design|ярк|светл|темн",
+                                change, flags=re.I):
+        data.update({k: old[k] for k in DESIGN_KEYS if old.get(k)})
+
+    # ── двойной контроль: автопроверка правил + ИИ-редактор ──
+    problems = lint(data, lang_code, audience, count, bool(facts), quiz_on)
+    log.info("Автопроверка черновика: замечаний %d", len(problems))
+    reviewed = False
+    # при правке не переписываем то, что человек уже одобрил
+    if EDITOR and (problems or not change) and deadline - time.monotonic() > 30:
+        await stage("🔍 Редактор проверяет факты, язык и повторы…")
+        try:
+            review = build_review_prompt(data, problems, lang["prompt"], topic, details, audience, bool(change))
+            edited = await gemini.ask(review, min(deadline, time.monotonic() + 120))
+            merged = merge_review(data, edited)
+            if merged:
+                after = lint(merged, lang_code, audience, count, bool(facts), quiz_on)
+                if len(after) <= len(problems):  # правка не должна делать хуже
+                    log.info("После редактора замечаний %d", len(after))
+                    data, reviewed = merged, True
+        except Exception as exc:
+            log.warning("Редактор не ответил: %s", exc)
+    data = polish(data, lang_code)
+    slides = data["slides"]
+    quiz = data["quiz"]
 
     theme = str(data.get("theme") or "").lower()
     low = details.lower()
@@ -692,7 +1087,6 @@ sentences, image_query values, calm_color and calm_style word for word."""
         bright = False
         if not explicit:
             theme = "business"
-    audience = find_audience(topic + " | " + details)
     if audience in ("school", "work"):  # сдержанно, без детских рисунков
         strict = True
         if not explicit and not bright:
@@ -718,7 +1112,8 @@ sentences, image_query values, calm_color and calm_style word for word."""
             calm_style = CALM_STYLES[number % len(CALM_STYLES)]
     plain = strict and theme == "dark" and not background and not drawings
 
-    icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
+    raw_icons = data.get("icons") if isinstance(data.get("icons"), list) else []
+    icons = [i for i in raw_icons if isinstance(i, str) and i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
     # собираем рисунки по ВСЕМ словам, а не только по первому
     known = list(dict.fromkeys(
@@ -731,21 +1126,33 @@ sentences, image_query values, calm_color and calm_style word for word."""
         # такого рисунка нет: поищем картинку для фона в интернете
         background_query = clean(data.get("background_query"), 60)
 
-    slides = slides[:count]
+    # что сохраняем для будущих правок (до того, как уберём факты со слайдов)
+    stored = {k: data.get(k) for k in ("title", "subtitle", "slides", "quiz") + DESIGN_KEYS}
+    raw = json.dumps(stored, ensure_ascii=False)[:60000]
+
     end_facts = []
     if facts == "end":
         end_facts = [sl["fact"] for sl in slides if sl["fact"]][:5]
     if facts != "slides":
         for sl in slides:
             sl["fact"] = ""
+    # ритм: вступление всегда с фото, «особых» макетов не больше трети
+    special = max(2, len(slides) // 3)
+    for n, sl in enumerate(slides):
+        if sl["layout"] != "photo":
+            special -= 1
+            if n == 0 or special < 0:
+                sl["layout"] = "photo"
+        sl["icon"] = sl["icon"] or icons[n % len(icons)]
     if len(slides) > 1:
         slides[0]["heading"] = lang["intro"] or clean(data.get("intro_label"), 40) or "Introduction"
         slides[-1]["heading"] = lang["conclusion"] or clean(data.get("conclusion_label"), 60) or "Conclusion"
 
     return {
         "end_facts": end_facts,
-        "raw": json.dumps({k: data.get(k) for k in ("title", "subtitle", "slides", "quiz", "calm_color", "calm_style")},
-                          ensure_ascii=False)[:20000],
+        "raw": raw,
+        "reviewed": reviewed,
+        "lang": lang_code,
         "answers_slide": answers_on,
         "bright": bright,
         "plain": plain,
@@ -754,8 +1161,8 @@ sentences, image_query values, calm_color and calm_style word for word."""
         "background_query": background_query,
         "mood": mood,
         "mood_word": MOODS[mood][1] if mood in MOODS else clean(data.get("photo_mood"), 30),
-        "title": clean(data.get("title") or topic, 100),
-        "subtitle": clean(data.get("subtitle"), 160),
+        "title": data["title"] or clean(topic, 100),
+        "subtitle": data["subtitle"],
         "theme": theme if theme in THEMES else "light",
         "icons": icons,
         "slides": slides,
@@ -1163,13 +1570,33 @@ async def check_pixabay() -> str:
         return f"Pixabay: нет связи ({type(exc).__name__})."
 
 
-def prepare_photo(raw: bytes, mood: str = "", size=(690, 600), bright: bool = False) -> bytes | None:
+def smart_fit(img: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Обрезка под рамку так, чтобы главный объект остался в кадре (ищем, где больше деталей)."""
+    w, h = img.size
+    ratio = size[0] / size[1]
+    cw, ch = min(w, round(h * ratio)), min(h, round(w / ratio))
+    scale = 240 / max(w, h)
+    edges = img.convert("L").resize((max(8, round(w * scale)), max(8, round(h * scale)))).filter(
+        ImageFilter.FIND_EDGES)
+    edges = ImageOps.expand(ImageOps.crop(edges, 2), 2, 0)  # рамка фильтра не считается деталью
+    best, box = -1.0, (0, 0)
+    for k in range(9):
+        f = k / 8
+        x, y = round(f * (w - cw)), round(f * (h - ch))
+        window = edges.crop((round(x * scale), round(y * scale), round((x + cw) * scale), round((y + ch) * scale)))
+        score = ImageStat.Stat(window).sum[0] * (1 - 0.3 * abs(f - 0.5))  # центр в приоритете
+        if score > best:
+            best, box = score, (x, y)
+    return img.resize(size, Image.Resampling.LANCZOS, box=(box[0], box[1], box[0] + cw, box[1] + ch))
+
+
+def prepare_photo(raw: bytes, mood: str = "", size=(900, 782), bright: bool = False) -> bytes | None:
     """Обрезает фото ровно под рамку на слайде (без растягивания)."""
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            if img.width < 320 or img.height < 220 or img.width * img.height > 40_000_000:
-                return None
-            fitted = ImageOps.fit(ImageOps.exif_transpose(img).convert("RGB"), size)
+            if img.width < 480 or img.height < 320 or img.width * img.height > 40_000_000:
+                return None  # мелкое фото на слайде будет мутным
+            fitted = smart_fit(ImageOps.exif_transpose(img).convert("RGB"), size)
             if mood == "retro":  # сепия, как на старых снимках
                 sepia = ImageOps.colorize(ImageOps.grayscale(fitted), "#2b1d0e", "#f5e6c8")
                 # вместе с "яркими цветами" сепия только лёгкая
@@ -1179,14 +1606,14 @@ def prepare_photo(raw: bytes, mood: str = "", size=(690, 600), bright: bool = Fa
             if bright:
                 fitted = ImageEnhance.Color(fitted).enhance(1.35)
             out = io.BytesIO()
-            fitted.save(out, "JPEG", quality=80, optimize=True)
+            fitted.save(out, "JPEG", quality=82, optimize=True)
             return out.getvalue()
     except Exception:
         return None
 
 
 async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
-                       kind: str = "photo", size=(690, 600),
+                       kind: str = "photo", size=(900, 782),
                        bright: bool = False, skip: set | None = None, chooser=None) -> list[bytes | None]:
     """По одному разному фото на слайд. Если фото нет, слайд просто будет без него."""
     options: list[list[bytes]] = [[] for _ in queries]
@@ -1212,7 +1639,16 @@ async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
                             if r.status != 200:
                                 log.warning("Фото не скачалось: %s ответил %s", r.url.host, r.status)
                                 continue
-                            raw = await r.read()
+                            if (r.content_length or 0) > MAX_PHOTO_BYTES:
+                                continue
+                            raw = await r.content.read(MAX_PHOTO_BYTES + 1)
+                            while len(raw) <= MAX_PHOTO_BYTES:  # read(n) отдаёт данные частями
+                                chunk = await r.content.read(MAX_PHOTO_BYTES + 1 - len(raw))
+                                if not chunk:
+                                    break
+                                raw += chunk
+                            if len(raw) > MAX_PHOTO_BYTES:  # огромные файлы съедают память хостинга
+                                continue
                     except Exception as exc:
                         log.warning("Фото не скачалось: %s", type(exc).__name__)
                         continue
@@ -1234,35 +1670,154 @@ async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
                 await asyncio.wait_for(one(i, query), left)
             except asyncio.TimeoutError:
                 break
+            except Exception as exc:  # одно неудачное фото не должно ронять сборку
+                log.warning("Фото для «%s»: %s", query, type(exc).__name__)
 
     picks: dict[int, int] = {}
-    if chooser and any(len(found) > 1 for found in options):
+    if chooser and any(found for found in options):
         filled = [i for i, found in enumerate(options) if found]
         chosen = await chooser([queries[i] for i in filled], [options[i] for i in filled])
         picks = dict(zip(filled, chosen))
-    return [found[picks.get(i, 0) if 0 <= picks.get(i, 0) < len(found) else 0] if found else None
-            for i, found in enumerate(options)]
+    result = []
+    for i, found in enumerate(options):
+        k = picks.get(i, 0)
+        result.append(None if not found or k == -1 else found[k if 0 <= k < len(found) else 0])
+    return result
 
 
 # ───────────────────────── Сборка pptx ─────────────────────────
+# Каждый слайд сначала рассчитывается: текст измеряется настоящим шрифтом,
+# подбирается макет и кегль, и только потом всё расставляется.
+
+CONTENT_X, CONTENT_W, CONTENT_TOP = 0.95, 11.45, 1.68  # дюймы
+COLUMN_W = 6.6                                         # колонка текста рядом с фото
+PHOTO_W, PHOTO_H = 4.5, 3.91
+ARIAL_WIDTH = {False: 1.04, True: 1.08}                # Arial чуть шире Roboto, плюс запас
+METERS: dict[bool, ImageFont.FreeTypeFont] = {}
+
+
+def text_width(text: str, size: float, bold: bool = False) -> float:
+    """Ширина строки в дюймах."""
+    asian = sum(unicodedata.east_asian_width(ch) in "WF" for ch in text)
+    if asian:
+        text = "".join(ch for ch in text if unicodedata.east_asian_width(ch) not in "WF")
+    if FONTS:
+        if bold not in METERS:
+            METERS[bold] = ImageFont.truetype(FONTS[int(bold)], 200)
+        em = METERS[bold].getlength(text) / 200 * ARIAL_WIDTH[bold]
+    else:
+        em = len(text) * 0.58
+    return (em + asian) * size / 72
+
+
+def wrap_by(text: str, measure, width: float) -> list[str]:
+    """Перенос по словам. Неразрывный пробел не рвётся."""
+    lines, line = [], ""
+    for word in re.split(r"[ \t\n]+", text.strip(" \t\n")):
+        candidate = f"{line} {word}" if line else word
+        if measure(candidate) <= width:
+            line = candidate
+            continue
+        if line:
+            lines.append(line)
+        line = word
+        while len(line) > 1 and measure(line) > width:  # очень длинное слово режем
+            cut = len(line) - 1
+            while cut > 1 and measure(line[:cut]) > width:
+                cut -= 1
+            lines.append(line[:cut])
+            line = line[cut:]
+    return lines + [line] if line else lines
+
+
+def block_height(texts: list[str], width: float, size: float, bold: bool = False, gap: float = 0) -> float:
+    """Высота абзацев в дюймах. width: место под сами буквы, gap: пунктов между абзацами."""
+    lines = sum(len(wrap_by(t, lambda s: text_width(s, size, bold), width)) or 1 for t in texts)
+    return lines * size * 1.2 / 72 + gap * max(0, len(texts) - 1) / 72
 
 
 def fit_size(texts: list[str], width: float, height: float, biggest: int, smallest: int,
-             gap: int = 0) -> int:
-    """Подбирает кегль, чтобы текст не вылезал за рамку (ширина и высота в дюймах)."""
+             gap: int = 0, bold: bool = False) -> int:
+    """Самый крупный кегль, при котором текст помещается в рамку."""
     for size in range(biggest, smallest - 1, -1):
-        per_line = width * 72 / size
-        total = 0.0
-        for text in texts:
-            units = sum(1.0 if unicodedata.east_asian_width(ch) in "WF" else 0.55 for ch in text)
-            total += math.ceil(units / (per_line * 0.95) or 1) * size * 1.2 + gap
-        if total <= height * 72:
+        if block_height(texts, width, size, bold, gap) <= height - 0.1:
             return size
     return smallest
 
 
+def glue(text: str, lang: str) -> str:
+    """Предлоги и тире не остаются одни на краю строки."""
+    if lang not in ("ru", "uk"):
+        return text
+    text = re.sub(r"(?i)(?<![^\s(«\u00a0])(в|и|к|о|с|у|я|а|на|по|из|за|от|до|не|но|ни|со|во|ко|об|і|й|з|є|та|що|із|зі) ",
+                  "\\1\u00a0", text)
+    return text.replace(" —", "\u00a0—")
+
+
+def rows_height(bullets: list[str], width: float, size: int, layout: str) -> float:
+    if layout == "steps":
+        return sum(max(0.55, block_height([b], width - 0.85, size) + 0.1) for b in bullets) + 0.14 * (len(bullets) - 1)
+    return block_height(bullets, width - 0.2 - size * 1.1 / 72, size, gap=10) + 0.1
+
+
+def plan_slide(item: dict, has_photo: bool, bottom: float, lang: str) -> dict:
+    """Решает, как показать слайд, чтобы текст был крупным и ничего не вылезало."""
+    lead = glue(item["lead"], lang)
+    bullets = [glue(b, lang) for b in item["bullets"]]
+    layout = item.get("layout") or "photo"
+    moved: list[str] = []  # то, что не поместилось, уходит в заметки докладчика
+    while True:
+        cards = layout == "cards" and 2 <= len(bullets) <= 4
+        width = COLUMN_W if has_photo and not cards else CONTENT_W
+        lead_size = fit_size([lead], width - 0.2, 0.8, 20, 15) if lead else 0
+        lead_h = block_height([lead], width - 0.2, lead_size) + 0.12 if lead else 0
+        top = CONTENT_TOP + (lead_h + 0.18 if lead else 0)
+        area = bottom - top
+        plan = {"layout": "cards" if cards else layout if layout in ("steps",) else "bullets",
+                "photo": has_photo and not cards, "width": width, "lead": lead, "lead_size": lead_size,
+                "lead_h": lead_h, "top": top, "area": area, "bullets": bullets, "moved": moved}
+        if cards:
+            card_w = (CONTENT_W - 0.25 * (len(bullets) - 1)) / len(bullets)
+            for size in range(22, 15, -1):
+                if max(block_height([b], card_w - 0.4, size) for b in bullets) + 1.15 <= area:
+                    return dict(plan, size=size)
+            layout = "photo"
+            continue
+        for size in range(24, 15, -1):
+            if rows_height(bullets, width, size, plan["layout"]) <= area:
+                return dict(plan, size=size)
+        # не помещается: освобождаем место по шагам, не уменьшая шрифт до нечитаемого
+        if has_photo:
+            has_photo = False
+        elif layout == "steps":
+            layout = "photo"
+        else:
+            for size in (15, 14):
+                if rows_height(bullets, width, size, plan["layout"]) <= area:
+                    return dict(plan, size=size)
+            if lead:
+                moved.append(lead)
+                lead = ""
+            elif len(bullets) > 2:
+                moved.append(bullets[-1])
+                bullets = bullets[:-1]
+            else:
+                return dict(plan, size=14)
+
+
+def set_bullet(para, size: int, color: str) -> None:
+    """Настоящий маркер с выступом: переносы строк ровные."""
+    pPr = para._p.get_or_add_pPr()
+    indent = int(Pt(size * 1.1))
+    pPr.set("marL", str(indent))
+    pPr.set("indent", str(-indent))
+    fill = etree.SubElement(etree.SubElement(pPr, qn("a:buClr")), qn("a:srgbClr"))
+    fill.set("val", color)
+    etree.SubElement(pPr, qn("a:buChar")).set("char", "•")
+
+
 def add_text(slide, x, y, w, h, texts, size, color, bold=False, italic=False,
-             align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, gap=0):
+             align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, gap=0, bullet=""):
     frame = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h)).text_frame
     frame.word_wrap = True
     frame.vertical_anchor = anchor
@@ -1270,9 +1825,11 @@ def add_text(slide, x, y, w, h, texts, size, color, bold=False, italic=False,
         para = frame.paragraphs[0] if i == 0 else frame.add_paragraph()
         para.alignment = align
         para.space_after = Pt(gap)
+        if bullet:
+            set_bullet(para, size, bullet)
         run = para.add_run()
         # управляющие символы ломают XML презентации
-        run.text = re.sub(r"[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]", "", text)
+        run.text = CONTROL_CHARS.sub("", text)
         run.font.size = Pt(size)
         run.font.bold = bold
         run.font.italic = italic
@@ -1280,21 +1837,47 @@ def add_text(slide, x, y, w, h, texts, size, color, bold=False, italic=False,
         run.font.color.rgb = RGBColor.from_string(color)
 
 
-def add_box(slide, x, y, w, h, color):
-    shape = slide.shapes.add_shape(1, Inches(x), Inches(y), Inches(w), Inches(h))
+def add_box(slide, x, y, w, h, color, kind=MSO_SHAPE.RECTANGLE):
+    shape = slide.shapes.add_shape(kind, Inches(x), Inches(y), Inches(w), Inches(h))
     shape.fill.solid()
     shape.fill.fore_color.rgb = RGBColor.from_string(color)
     shape.line.fill.background()
+    # без стиля темы нет и тени (иначе часть просмотрщиков всё равно её рисует)
+    style = shape._element.find(qn("p:style"))
+    if style is not None:
+        shape._element.remove(style)
+    if kind == MSO_SHAPE.ROUNDED_RECTANGLE:
+        shape.adjustments[0] = 0.08
+
+
+def make_badge(icon: str, color: str) -> bytes:
+    """Значок слайда: цветной круг с белым рисунком — сквозной мотив презентации."""
+    big = Image.new("RGBA", (480, 480), (0, 0, 0, 0))
+    ImageDraw.Draw(big).ellipse([0, 0, 479, 479], fill=hex_rgb(color) + (255,))
+    mark = Image.new("RGBA", (300, 300), (0, 0, 0, 0))
+    ICONS[icon](Pen(ImageDraw.Draw(mark), (255, 255, 255, 255), 3.0))
+    big.alpha_composite(mark, (90, 90))
+    out = io.BytesIO()
+    big.resize((160, 160), Image.Resampling.LANCZOS).save(out, "PNG")
+    return out.getvalue()
+
+
+def number_badge(slide, x, y, number: int, color: str):
+    add_box(slide, x, y, 0.46, 0.46, color, MSO_SHAPE.OVAL)
+    add_text(slide, x - 0.12, y, 0.7, 0.46, [str(number)], 16, "FFFFFF", bold=True,
+             align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
 
 
 def build_pptx(deck: dict, photos: list[bytes | None], details: str,
                background: bytes | None = None) -> bytes:
     theme, labels = deck["theme"], deck["labels"]
-    _, _, accent, fg, muted, fact_bg = THEMES[theme]
+    lang = deck.get("lang", "")
+    _, card_color, accent, fg, muted, soft = THEMES[theme]
     calm = deck.get("calm")
     if calm:
-        _, accent, _, fact_bg = calm_palette(calm)
+        _, accent, _, soft = calm_palette(calm)
         fg, muted = THEMES["business"][3:5]
+    on_accent = THEMES["dark"][0] if theme == "dark" and not calm else "FFFFFF"
     thanks = wants_thanks(details)
 
     prs = Presentation()
@@ -1305,6 +1888,7 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
     seed = random.randrange(10**6)
 
     backgrounds: dict[tuple, bytes] = {}
+    badges: dict[str, bytes] = {}
 
     def new_slide(card=(0.55, 0.4, 12.78, 7.1)):
         slide = prs.slides.add_slide(prs.slide_layouts[6])
@@ -1319,81 +1903,146 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
         slide.shapes.add_picture(io.BytesIO(picture), 0, 0, prs.slide_width, prs.slide_height)
         return slide
 
-    # Титульный слайд
+    def picture(slide, data: bytes, x, y, w, h):
+        slide.shapes.add_picture(io.BytesIO(data), Inches(x), Inches(y), Inches(w), Inches(h))
+
+    # Титульный слайд: блок заголовка точно по центру
     s = new_slide((0.9, 1.3, 12.4, 6.2))
-    add_box(s, 1.5, 1.9, 1.5, 0.1, accent)
     count = len(deck["slides"])
     cover = photos[count] if len(photos) > count else None
     wide = 6.1 if cover else 10.5
-    add_text(s, 1.4, 2.15, wide, 2.3, [deck["title"]],
-             fit_size([deck["title"]], wide - 0.2, 2.2, 48, 24), fg, bold=True, anchor=MSO_ANCHOR.MIDDLE)
-    if deck["subtitle"]:
-        add_text(s, 1.4, 4.6, wide, 1.2, [deck["subtitle"]],
-                 fit_size([deck["subtitle"]], wide - 0.2, 1.1, 22, 14), muted)
+    title, subtitle = glue(deck["title"], lang), glue(deck["subtitle"], lang)
+    title_size = fit_size([title], wide - 0.2, 2.5, 48, 26, bold=True)
+    title_h = block_height([title], wide - 0.2, title_size, bold=True) + 0.15
+    sub_size = fit_size([subtitle], wide - 0.2, 1.2, 22, 15)
+    sub_h = block_height([subtitle], wide - 0.2, sub_size) + 0.15 if subtitle else 0
+    top = (7.5 - (0.35 + title_h + (sub_h + 0.15 if subtitle else 0))) / 2
+    add_box(s, 1.5, top, 1.5, 0.1, accent)
+    add_text(s, 1.4, top + 0.3, wide, title_h, [title], title_size, fg, bold=True)
+    if subtitle:
+        add_text(s, 1.4, top + 0.45 + title_h, wide, sub_h, [subtitle], sub_size, muted)
     if cover:
-        s.shapes.add_picture(io.BytesIO(cover), Inches(7.7), Inches(1.8), Inches(4.5), Inches(3.91))
+        add_box(s, 7.86, 1.94, PHOTO_W, PHOTO_H, accent)
+        picture(s, cover, 7.7, 1.8, PHOTO_W, PHOTO_H)
 
-    def header(slide, number: int, heading: str):
-        add_box(slide, 0.95, 0.72, 0.12, 0.72, accent)
-        add_text(slide, 1.2, 0.62, 9.9, 0.95, [heading],
-                 fit_size([heading], 9.7, 0.85, 30, 20), fg, bold=True, anchor=MSO_ANCHOR.MIDDLE)
+    def header(slide, number: int, heading: str, icon: str):
+        if icon not in badges:
+            badges[icon] = make_badge(icon, accent)
+        picture(slide, badges[icon], 0.9, 0.67, 0.76, 0.76)
+        heading = glue(heading, lang)
+        add_text(slide, 1.82, 0.57, 9.4, 0.98, [heading],
+                 fit_size([heading], 9.2, 0.98, 30, 20, bold=True), fg, bold=True, anchor=MSO_ANCHOR.MIDDLE)
         add_text(slide, 11.3, 0.72, 1.15, 0.5, [f"{number}/{total}"], 16, muted, align=PP_ALIGN.RIGHT)
 
+    # Сначала рассчитываем все слайды, потом выравниваем кегль, чтобы он не «прыгал»
+    plans = []
     for i, item in enumerate(deck["slides"]):
+        photo = photos[i] if i < len(photos) else None
+        last_thanks = thanks and not deck["quiz"] and not end_facts and i == len(deck["slides"]) - 1
+        fact = glue(f"{labels['fact']}: {item['fact']}", lang) if item["fact"] else ""
+        fact_size, fact_h, bottom = 0, 0.0, 6.9
+        if fact:
+            fact_size = fit_size([fact], CONTENT_W - 0.55, 1.0, 18, 14)
+            fact_h = max(0.75, block_height([fact], CONTENT_W - 0.55, fact_size) + 0.24)
+            bottom = 6.85 - fact_h - 0.18
+        elif last_thanks:
+            bottom = 6.4
+        plan = plan_slide(item, bool(photo), bottom, lang)
+        plan.update(fact=fact, fact_size=fact_size, fact_h=fact_h, bottom=bottom, last_thanks=last_thanks)
+        plans.append(plan)
+    sizes = [p["size"] for p in plans if p["layout"] != "cards"]
+    cap = max(18, min(sizes)) if sizes else 24
+
+    for i, (item, plan) in enumerate(zip(deck["slides"], plans)):
         number = i + 2
         s = new_slide()
-        header(s, number, item["heading"] or deck["title"])
-        photo = photos[i] if i < len(photos) else None
-        width = 6.6 if photo else 11.3
-        y = 1.7
-        if item["lead"]:
-            add_text(s, 0.95, y, width, 0.85, [item["lead"]],
-                     fit_size([item["lead"]], width - 0.2, 0.75, 20, 13), muted, italic=True)
-            y += 0.95
-        last_thanks = thanks and not deck["quiz"] and not end_facts and i == len(deck["slides"]) - 1
-        bottom = 5.55 if item["fact"] or last_thanks else 6.8
-        bullets = [f"• {b}" for b in item["bullets"]]
-        add_text(s, 0.95, y, width, bottom - y, bullets,
-                 fit_size(bullets, width - 0.2, bottom - y - 0.1, 28, 12, gap=14), fg, gap=14)
-        if photo:
-            s.shapes.add_picture(io.BytesIO(photo), Inches(7.85), Inches(1.75), Inches(4.5), Inches(3.91))
-        if item["fact"]:
-            fact = f"{labels['fact']}: {item['fact']}"
-            add_box(s, 0.95, 5.8, 11.45, 0.85, fact_bg)
-            add_text(s, 1.1, 5.82, 11.15, 0.8, [fact], fit_size([fact], 10.9, 0.7, 17, 12), fg,
-                     bold=True, anchor=MSO_ANCHOR.MIDDLE)
-        if last_thanks:
-            add_text(s, 0.95, 6.65, 11.45, 0.4, [labels["thanks"]], 16, accent, bold=True, align=PP_ALIGN.CENTER)
+        header(s, number, item["heading"] or deck["title"], item.get("icon") or deck["icons"][0])
+        bottom, top, bullets = plan["bottom"], plan["top"], plan["bullets"]
+        side_left = plan["photo"] and i % 2 == 1  # фото чередуются: справа, слева
+        x = CONTENT_X + CONTENT_W - COLUMN_W if side_left else CONTENT_X
+        width = plan["width"]
+        # без фото места больше, поэтому кегль может быть чуть крупнее общего
+        size = min(plan["size"], cap if plan["photo"] else cap + 2) if plan["layout"] != "cards" else plan["size"]
+        if plan["lead"]:
+            add_text(s, x, CONTENT_TOP, width, plan["lead_h"], [plan["lead"]], plan["lead_size"], muted, italic=True)
+
+        if plan["layout"] == "cards":
+            n = len(bullets)
+            card_w = (CONTENT_W - 0.25 * (n - 1)) / n
+            text_h = max(block_height([b], card_w - 0.4, size) for b in bullets)
+            card_h = min(bottom - top, max(2.4, text_h + 1.35))
+            card_y = top + (bottom - top - card_h) / 3
+            for k, text in enumerate(bullets):
+                cx = CONTENT_X + k * (card_w + 0.25)
+                add_box(s, cx, card_y, card_w, card_h, soft, MSO_SHAPE.ROUNDED_RECTANGLE)
+                number_badge(s, cx + 0.2, card_y + 0.22, k + 1, accent) if on_accent == "FFFFFF" else \
+                    add_box(s, cx + 0.2, card_y + 0.22, 0.6, 0.09, accent)
+                add_text(s, cx + 0.1, card_y + 0.85, card_w - 0.2, card_h - 0.95, [text], size, fg)
+        elif plan["layout"] == "steps":
+            heights = [max(0.55, block_height([b], width - 0.85, size) + 0.1) for b in bullets]
+            free = bottom - top - sum(heights) - 0.14 * (len(bullets) - 1)
+            step = 0.14 + max(0.0, min(0.3, free / len(bullets)))
+            y = top
+            for k, (text, height) in enumerate(zip(bullets, heights)):
+                add_box(s, x + 0.05, y + 0.02, 0.46, 0.46, accent, MSO_SHAPE.OVAL)
+                add_text(s, x - 0.07, y + 0.02, 0.7, 0.46, [str(k + 1)], 16, on_accent, bold=True,
+                         align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+                add_text(s, x + 0.65, y, width - 0.65, height, [text], size, fg)
+                y += height + step
+        else:
+            used = rows_height(bullets, width, size, "bullets")
+            free = max(0.0, bottom - top - used)
+            gap = round(10 + min(20.0, free * 72 / max(1, len(bullets)) * 0.6))
+            add_text(s, x, top, width, bottom - top, bullets, size, fg, gap=gap, bullet=accent)
+
+        if plan["photo"]:
+            px = CONTENT_X if side_left else CONTENT_X + CONTENT_W - PHOTO_W
+            py = CONTENT_TOP + max(0.0, (bottom - CONTENT_TOP - PHOTO_H) / 2)
+            add_box(s, px + (-0.13 if side_left else 0.13), py + 0.13, PHOTO_W, PHOTO_H, soft)
+            picture(s, photos[i], px, py, PHOTO_W, PHOTO_H)
+        if plan["fact"]:
+            fy = 6.85 - plan["fact_h"]
+            add_box(s, CONTENT_X, fy, CONTENT_W, plan["fact_h"], soft, MSO_SHAPE.ROUNDED_RECTANGLE)
+            add_box(s, CONTENT_X, fy + 0.12, 0.09, plan["fact_h"] - 0.24, accent)
+            add_text(s, CONTENT_X + 0.22, fy, CONTENT_W - 0.35, plan["fact_h"], [plan["fact"]],
+                     plan["fact_size"], fg, anchor=MSO_ANCHOR.MIDDLE)
+        if plan["last_thanks"] and labels["thanks"]:
+            add_text(s, CONTENT_X, 6.45, CONTENT_W, 0.45, [labels["thanks"]], 18, accent, bold=True,
+                     align=PP_ALIGN.CENTER)
+        if plan["moved"]:
+            s.notes_slide.notes_text_frame.text = "\n".join(plan["moved"])
+
+    def list_slide(number: int, heading: str, lines: list[str], icon: str, biggest: int, bullet: str = ""):
+        s = new_slide()
+        header(s, number, heading, icon)
+        lines = [glue(line, lang) for line in lines]
+        room = CONTENT_W - 0.2 - (biggest * 1.1 / 72 if bullet else 0)
+        size = fit_size(lines, room, 4.35, biggest, 13, gap=16)
+        free = max(0.0, 4.25 - block_height(lines, room, size, gap=16))
+        gap = round(16 + min(24.0, free * 72 / max(1, len(lines)) * 0.6))
+        add_text(s, 1.0, 1.85, 11.3, 4.35, lines, size, fg, gap=gap, bullet=bullet)
+        return s
+
+    def add_thanks(slide):
+        if thanks and labels["thanks"]:
+            add_text(slide, 1.0, 6.3, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
 
     if end_facts:
-        s = new_slide()
-        header(s, total - int(bool(deck["quiz"])) - int(answers_slide), labels["facts"])
-        lines = [f"• {f}" for f in end_facts]
-        add_text(s, 1.0, 1.9, 11.3, 4.2, lines, fit_size(lines, 11.1, 4.0, 24, 14, gap=16), fg, gap=16)
-        if thanks and labels["thanks"] and not deck["quiz"]:
-            add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
+        s = list_slide(total - int(bool(deck["quiz"])) - int(answers_slide), labels["facts"], end_facts,
+                       "bulb", 24, bullet=accent)
+        if not deck["quiz"]:
+            add_thanks(s)
 
     # Контрольные вопросы и отдельный слайд с ответами
     if deck["quiz"]:
-        s = new_slide()
-        header(s, total - int(answers_slide), labels["quiz"])
         questions = [f"{n}. {q['question']}" for n, q in enumerate(deck["quiz"], 1)]
-        add_text(s, 1.0, 1.9, 11.3, 4.2, questions,
-                 fit_size(questions, 11.1, 4.0, 26, 15, gap=18), fg, gap=18)
-
+        answers = [f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1)]
+        s = list_slide(total - int(answers_slide), labels["quiz"], questions, "question", 26)
         if answers_slide:
-            s = new_slide()
-            header(s, total, labels["answers"])
-            answers = [f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1)]
-            add_text(s, 1.0, 1.9, 11.3, 4.2, answers,
-                     fit_size(answers, 11.1, 4.0, 26, 15, gap=18), fg, gap=18)
-            if thanks and labels["thanks"]:
-                add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
+            add_thanks(list_slide(total, labels["answers"], answers, "bulb", 26))
         else:  # ответы только в заметках докладчика
-            if thanks and labels["thanks"]:
-                add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
-            s.notes_slide.notes_text_frame.text = labels["answers"] + ":\n" + "\n".join(
-                f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1))
+            add_thanks(s)
+            s.notes_slide.notes_text_frame.text = labels["answers"] + ":\n" + "\n".join(answers)
 
     out = io.BytesIO()
     prs.save(out)
@@ -1431,29 +2080,14 @@ def load_fonts() -> tuple[str, str] | None:
 FONTS = load_fonts()
 
 
-def wrap_text(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
-    lines, line = [], ""
-    for word in text.split():
-        candidate = f"{line} {word}".strip()
-        if font.getlength(candidate) <= width:
-            line = candidate
-            continue
-        if line:
-            lines.append(line)
-        line = word
-        while len(line) > 1 and font.getlength(line) > width:  # очень длинное слово режем
-            cut = len(line) - 1
-            while cut > 1 and font.getlength(line[:cut]) > width:
-                cut -= 1
-            lines.append(line[:cut])
-            line = line[cut:]
-    return lines + [line] if line else lines
+# шрифт Roboto не знает эти письменности (армянская, арабская, иероглифы…): PDF был бы из квадратиков
+NO_PDF_CHARS = re.compile("[\u0530-\u1dff\u2e80-\U0010ffff]")
 
 
 def draw_textbox(page: Image.Image, shape, box: tuple) -> None:
     x, y, w, h = box
     pad_x, pad_y = 0.1 * PX, 0.05 * PX
-    rows = []  # (строка, шрифт, цвет, выравнивание, высота)
+    rows = []  # [строка, шрифт, цвет, выравнивание, высота, отступ, маркер, цвет маркера]
     for para in shape.text_frame.paragraphs:
         if not para.runs:
             continue
@@ -1461,28 +2095,56 @@ def draw_textbox(page: Image.Image, shape, box: tuple) -> None:
         size = style.size.pt * PX / 72
         font = ImageFont.truetype(FONTS[1 if style.bold else 0], round(size))
         color = hex_rgb(str(style.color.rgb))
-        for line in wrap_text(para.text, font, w - 2 * pad_x):
-            rows.append([line, font, color, para.alignment, size * 1.2])
+        indent, mark, mark_color = 0.0, "", color
+        pPr = para._p.pPr
+        if pPr is not None and pPr.find(qn("a:buChar")) is not None:
+            indent = int(pPr.get("marL", "0")) * PX / EMU
+            mark = pPr.find(qn("a:buChar")).get("char")
+            picked = pPr.find(f"{qn('a:buClr')}/{qn('a:srgbClr')}")
+            mark_color = hex_rgb(picked.get("val")) if picked is not None else color
+        for n, line in enumerate(wrap_by(para.text, font.getlength, w - 2 * pad_x - indent)):
+            rows.append([line, font, color, para.alignment, size * 1.2, indent, "" if n else mark, mark_color])
         if rows and para.space_after:
             rows[-1][4] += para.space_after.pt * PX / 72
     total = sum(row[4] for row in rows)
     anchor = shape.text_frame.vertical_anchor
     top = y + (max(0, (h - total) / 2) if anchor == MSO_ANCHOR.MIDDLE else pad_y)
     draw = ImageDraw.Draw(page)
-    for line, font, color, align, height in rows:
+    for line, font, color, align, height, indent, mark, mark_color in rows:
         length = font.getlength(line)
         if align == PP_ALIGN.CENTER:
             left = x + (w - length) / 2
         elif align == PP_ALIGN.RIGHT:
             left = x + w - pad_x - length
         else:
-            left = x + pad_x
+            left = x + pad_x + indent
+        if mark:
+            draw.text((x + pad_x, top), mark, font=font, fill=mark_color)
         draw.text((left, top), line, font=font, fill=color)
         top += height
 
 
-def build_pdf(pptx_data: bytes) -> bytes:
+def draw_shape(page: Image.Image, shape, box: tuple) -> None:
+    x, y, w, h = box
+    color = hex_rgb(str(shape.fill.fore_color.rgb))
+    if shape.auto_shape_type == MSO_SHAPE.RECTANGLE:
+        ImageDraw.Draw(page).rectangle([x, y, x + w, y + h], fill=color)
+        return
+    mask = Image.new("L", (w * 3, h * 3), 0)  # втрое крупнее: гладкие края
+    pen = ImageDraw.Draw(mask)
+    if shape.auto_shape_type == MSO_SHAPE.OVAL:
+        pen.ellipse([0, 0, w * 3 - 1, h * 3 - 1], fill=255)
+    else:
+        pen.rounded_rectangle([0, 0, w * 3 - 1, h * 3 - 1], radius=shape.adjustments[0] * min(w, h) * 3, fill=255)
+    page.paste(color, (x, y), mask.resize((w, h), Image.Resampling.LANCZOS))
+
+
+def build_pdf(pptx_data: bytes) -> bytes | None:
     prs = Presentation(io.BytesIO(pptx_data))
+    if any(NO_PDF_CHARS.search(shape.text_frame.text)
+           for slide in prs.slides for shape in slide.shapes if shape.has_text_frame):
+        log.info("PDF пропущен: в шрифте нет нужных букв")
+        return None
     size = (round(prs.slide_width * PX / EMU), round(prs.slide_height * PX / EMU))
     pages = []
     for slide in prs.slides:
@@ -1491,11 +2153,11 @@ def build_pdf(pptx_data: bytes) -> bytes:
             box = tuple(round(v * PX / EMU) for v in (shape.left, shape.top, shape.width, shape.height))
             x, y, w, h = box
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                with Image.open(io.BytesIO(shape.image.blob)) as picture:
-                    page.paste(picture.convert("RGB").resize((w, h), Image.Resampling.LANCZOS), (x, y))
+                with Image.open(io.BytesIO(shape.image.blob)) as source:
+                    image = source.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+                    page.paste(image, (x, y), image)
             elif shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
-                ImageDraw.Draw(page).rectangle([x, y, x + w, y + h],
-                                               fill=hex_rgb(str(shape.fill.fore_color.rgb)))
+                draw_shape(page, shape, box)
             elif shape.has_text_frame:
                 draw_textbox(page, shape, box)
         pages.append(page)
@@ -1553,7 +2215,7 @@ GREETING = (
     "✅ Нужен слайд с ответами? Напиши: Космос | с вопросами и ответами\n"
     "🙏 Нужна благодарность? Напиши: Космос, спасибо за внимание\n"
     "🎯 Для кого? Добавь: для школы, для работы или для маленьких деток\n\n"
-    "✏️ После отправки можно написать: поменяй …, добавь …, убери …\n\n"
+    "✏️ Чтобы изменить готовую: ответь на файл или напиши: поменяй …, добавь …, убери …\n\n"
     "Жду твою тему! 🚀"
 )
 
@@ -1562,7 +2224,8 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
     dp = Dispatcher()
     awaiting: dict[int, str] = {}
     busy: set[int] = set()
-    last: dict[int, dict] = {}  # остання презентація кожного користувача
+    last: OrderedDict[int, dict] = OrderedDict()  # остання презентація (тільки MAX_REMEMBERED людей)
+    slots = asyncio.Semaphore(MAX_PARALLEL)       # одновременные сборки: бережём память хостинга
     prompts = {
         "slides": f"Напиши число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
         "lang": "Напиши язык:",
@@ -1570,6 +2233,22 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         "bg": "Что нарисовать на фоне? Например: собачки, космос, цветы. Или напиши «авто».",
         "mood": "Какие фото хочешь? Например: грустные, уютные, ностальгия. Или «авто».",
     }
+
+    async def send(call):
+        """Повторяет отправку, если Telegram на секунду недоступен: готовая работа не пропадает."""
+        for attempt in range(3):
+            try:
+                return await call()
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramNetworkError:
+                await asyncio.sleep(3 * (attempt + 1))
+        return await call()
+
+    @dp.errors()
+    async def on_error(event: ErrorEvent):
+        log.error("Необработанная ошибка: %s", event.exception, exc_info=event.exception)
+        return True
 
     @dp.message(CommandStart())
     @dp.message(Command("help"))
@@ -1581,16 +2260,54 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 
     @dp.message(Command("check"))
     async def check(message: Message):
-        await message.answer(f"Версия бота: {VERSION}\n{await check_pixabay()}")
+        editor = "включён" if EDITOR else "выключен"
+        await message.answer(f"Версия бота: {VERSION}\nИИ-редактор: {editor}\n{await check_pixabay()}")
 
     @dp.message(Command("cancel"))
     async def cancel(message: Message):
         awaiting.pop(message.from_user.id, None)
         await message.answer("Отменено. Отправь тему.")
 
+    async def apply_value(message: Message, mode: str, text: str):
+        """Сохраняет значение, которое человек ввёл текстом."""
+        uid = message.from_user.id
+        s = store.get(uid)
+        if mode == "slides":
+            number = re.search(r"\d+", text)
+            if not number:
+                awaiting[uid] = mode
+                await message.answer(prompts[mode])
+                return
+            s.slides = max(MIN_SLIDES, min(MAX_SLIDES, int(number.group())))
+            reply = f"Слайдов: {s.slides}"
+        elif mode == "lang":
+            aliases = {"ru": "русский", "uk": "українська украинский", "en": "english английский"}
+            low = text.lower()
+            s.lang = next((code for code, names in aliases.items() if low == code or low in names.split()),
+                          text[:MAX_LANG_LEN])
+            reply = "Язык сохранён."
+        elif mode in ("bg", "mood"):
+            value = "" if text.lower() in ("авто", "auto", "нет") else text[:MAX_LANG_LEN]
+            if mode == "bg":
+                s.background = value
+                reply = "Фон сохранён."
+            else:
+                s.mood = find_mood(value) or value
+                reply = "Настроение фото сохранено."
+        else:
+            s.details = text[:MAX_DETAILS_LEN]
+            reply = "Пожелания сохранены. Теперь отправь тему."
+        store.save()
+        await message.answer(reply, reply_markup=keyboard(s))
+
     @dp.message(Command("slides", "lang", "details", "bg", "mood"))
     async def ask_value(message: Message):
-        mode = message.text.split()[0][1:].split("@")[0].lower()
+        command, _, value = message.text.partition(" ")
+        mode = command[1:].split("@")[0].lower()
+        if value.strip():  # «/slides 8» сразу применяет значение
+            awaiting.pop(message.from_user.id, None)
+            await apply_value(message, mode, value.strip())
+            return
         awaiting[message.from_user.id] = mode
         await message.answer(prompts[mode])
 
@@ -1598,19 +2315,22 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         """Меняет то же самое сообщение, чтобы не засорять чат."""
         try:
             await callback.message.edit_text(text, reply_markup=markup)
-        except TelegramBadRequest:
-            pass  # ничего не изменилось
+        except (TelegramBadRequest, AttributeError):  # не изменилось или сообщение слишком старое
+            pass
 
     @dp.callback_query(F.data.regexp(r"^(menu|slides|lang|details|color|bg|mood):"))
     async def buttons(callback: CallbackQuery):
         uid = callback.from_user.id
         kind, value = callback.data.split(":", 1)
         s = store.get(uid)
-        await callback.answer()
+        try:
+            await callback.answer()
+        except TelegramBadRequest:
+            pass  # кнопку нажали, пока бот перезапускался
         awaiting.pop(uid, None)
         if value in ("custom", "set"):
             awaiting[uid] = kind
-            await callback.message.answer(prompts[kind])
+            await callback.bot.send_message(callback.message.chat.id if callback.message else uid, prompts[kind])
             return
         if kind == "menu" and value != "main":
             await show(callback, *submenu(value, s))
@@ -1636,43 +2356,28 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         if text.startswith("/"):
             await message.answer("Такой команды нет. Отправь тему или /start.")
             return
-        s = store.get(uid)
         mode = awaiting.pop(uid, None)
-        if mode == "slides":
-            number = re.search(r"\d+", text)
-            if not number:
-                awaiting[uid] = mode
-                await message.answer(prompts[mode])
-                return
-            s.slides = max(MIN_SLIDES, min(MAX_SLIDES, int(number.group())))
-            reply = f"Слайдов: {s.slides}"
-        elif mode == "lang":
-            aliases = {"ru": "русский", "uk": "українська украинский", "en": "english английский"}
-            low = text.lower()
-            s.lang = next((code for code, names in aliases.items() if low == code or low in names.split()),
-                          text[:MAX_LANG_LEN])
-            reply = "Язык сохранён."
-        elif mode in ("bg", "mood"):
-            value = "" if text.lower() in ("авто", "auto", "нет") else text[:MAX_LANG_LEN]
-            if mode == "bg":
-                s.background = value
-                reply = "Фон сохранён."
-            else:
-                s.mood = find_mood(value) or value
-                reply = "Настроение фото сохранено."
-        elif mode == "details":
-            s.details = text[:MAX_DETAILS_LEN]
-            reply = "Пожелания сохранены. Теперь отправь тему."
+        if mode:
+            await apply_value(message, mode, text)
         else:
-            await make_presentation(message, text, s)
-            return
-        store.save()
-        await message.answer(reply, reply_markup=keyboard(s))
+            await make_presentation(message, text, store.get(uid))
 
     async def make_presentation(message: Message, text: str, s: Settings):
         uid = message.from_user.id
+        if uid in busy:
+            await message.answer("Уже собираю презентацию. Дождись завершения.")
+            return
         prev = last.get(uid)
-        change = text[:1500] if prev and re.match(CHANGE_WORDS, text, flags=re.I) else ""
+        reply = message.reply_to_message
+        replied = bool(reply and reply.document and reply.from_user and reply.from_user.id == message.bot.id)
+        wants_change = replied or is_change(text)
+        if wants_change and not prev:
+            if replied or re.search(DECK_WORDS, text.lower()):
+                await message.answer("Я не помню прошлую презентацию (бот мог перезапуститься). "
+                                     "Отправь тему заново вместе с пожеланиями.")
+                return
+            wants_change = False
+        change = text[:1500] if wants_change else ""
         if change:
             topic = prev["topic"]
             details, count = merge_change(prev["details"], change, prev["count"])
@@ -1681,12 +2386,16 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         if not topic:
             await message.answer("Напиши тему презентации.")
             return
-        if uid in busy:
-            await message.answer("Уже собираю презентацию. Дождись завершения.")
-            return
         busy.add(uid)
         lang_code, bg_wish, mood, color = s.lang, s.background, s.mood, s.theme  # фиксируем настройки
         status = None
+        title = f"Собираю презентацию: {topic[:200]} (слайдов: {count})"
+
+        async def progress(stage: str):
+            try:
+                await status.edit_text(f"{title}\n{stage}")
+            except Exception:
+                pass  # статус не важнее презентации
 
         async def heartbeat():
             while True:
@@ -1698,30 +2407,39 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 
         async def build():
             deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood, color,
-                                       prev["raw"] if change else "", change)
+                                       prev["raw"] if change else "", change, progress)
+            await progress("🖼 Подбираю фон и фотографии…")
             picture = None
             if deck["background_query"]:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
                                               size=(1600, 900)))[0]
-            queries = [sl["image_query"] for sl in deck["slides"]]
+            slides = deck["slides"]
+            queries = [sl["image_query"] for sl in slides]
             queries += queries[1:2] or queries[:1]  # останнє фото для титулу
+            need = [sl["layout"] != "cards" for sl in slides] + [True]
             new_photos = bool(re.search(r"фото|картин|зображен|изображен|photo", change, flags=re.I))
-            old = list(prev["photos"]) if change and not new_photos else []
-            photos = []
-            for query in queries:  # незмінні слайди зберігають свої фото
+            # «поменяй фото на 3 слайде» меняет только это фото; слайд 1 = титульный
+            numbers = {int(n) for n in re.findall(r"(?<!\d)\d{1,2}(?!\d)", change)} if new_photos else set()
+            replace = {len(slides) if n == 1 else n - 2 for n in numbers} or set(range(len(queries)))
+            old = list(prev["photos"]) if change else []
+            photos, skip = [], set()
+            for i, query in enumerate(queries):  # незмінні слайди зберігають свої фото
                 found = next((item for item in old if item[0] == query and item[1]), None)
                 if found:
                     old.remove(found)
+                    if new_photos and i in replace:
+                        skip.add(found[1])
+                        found = None
                 photos.append(found[1] if found else None)
-            missing = [i for i, photo in enumerate(photos) if photo is None]
+            missing = [i for i, photo in enumerate(photos) if photo is None and need[i]]
             if missing:
-                skip = {item[1] for item in prev["photos"]} if new_photos and prev else set()
                 fetched = await fetch_photos([queries[i] for i in missing], deck["mood_word"],
                                              deck["mood"], bright=deck["bright"], skip=skip,
                                              chooser=lambda q, o: gemini.pick_photos(deck["title"], q, o))
                 for i, photo in zip(missing, fetched):
                     photos[i] = photo
             deck["photo_cache"] = list(zip(queries, photos))
+            await progress("📐 Рассчитываю каждый слайд и собираю файл…")
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
             pdf = None
             if FONTS:
@@ -1733,22 +2451,30 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 
         beat = asyncio.create_task(heartbeat())
         try:
-            status = await message.answer(f"Собираю презентацию: {topic[:200]} (слайдов: {count})…")
-            deck, photos, data, pdf = await asyncio.wait_for(build(), BUILD_TIMEOUT)
+            status = await message.answer(f"{title}…")
+            if slots.locked():
+                await progress("⏳ В очереди: сейчас собираются другие презентации…")
+            async with slots:
+                deck, photos, data, pdf = await asyncio.wait_for(build(), BUILD_TIMEOUT)
             slides_total = 1 + len(deck["slides"]) + int(bool(deck["end_facts"])) + int(bool(deck["quiz"])) + int(bool(deck["quiz"]) and deck["answers_slide"])
             got = sum(p is not None for p in photos)
+            checked = ("Текст проверен автоматически и ИИ-редактором" if deck["reviewed"] else
+                       "Текст прошёл только автопроверку" if not change else "Правка внесена")
             if pdf:
-                await message.answer_document(
+                await send(lambda: message.answer_document(
                     BufferedInputFile(pdf, filename=file_name(deck["title"])[:-5] + ".pdf"),
-                    caption="PDF для просмотра: открывается сразу")
-            await message.answer_document(
+                    caption="PDF для просмотра: открывается сразу"))
+            await send(lambda: message.answer_document(
                 BufferedInputFile(data, filename=file_name(deck["title"])),
-                caption=f"{deck['title']}\nСлайдов: {slides_total} · фото: {got}\n"
+                caption=f"{deck['title']}\nСлайдов: {slides_total} · фото: {got}\n{checked}\n"
                         + ("Слайдов больше выбранного: вопросы и доп. слайды добавлены отдельно\n"
                            if slides_total > count else "")
-                        + "Хочешь изменить? Напиши, например: добавь слайд про … / поменяй фото / убери факты")
+                        + "Хочешь изменить? Ответь на этот файл или напиши: добавь слайд про … / поменяй фото"))
             last[uid] = {"topic": topic, "count": count, "details": details, "raw": deck["raw"],
                          "photos": deck["photo_cache"]}
+            last.move_to_end(uid)
+            while len(last) > MAX_REMEMBERED:
+                last.popitem(last=False)
         except UserError as exc:
             await message.answer(str(exc))
         except asyncio.TimeoutError:
@@ -1762,7 +2488,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             if status:
                 try:
                     await status.delete()
-                except TelegramBadRequest:
+                except Exception:
                     pass
 
     return dp
@@ -1771,15 +2497,15 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 async def start_web_server() -> web.AppRunner:
     """Нужен хостингам вроде Render: они проверяют, что открыт порт."""
     app = web.Application()
-    app.router.add_get("/", lambda _: _ok())
-    app.router.add_get("/health", lambda _: _ok())
+    app.router.add_get("/", _ok)
+    app.router.add_get("/health", _ok)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT") or 10000)).start()
     return runner
 
 
-async def _ok() -> web.Response:
+async def _ok(_: web.Request | None = None) -> web.Response:
     return web.Response(text="ok")
 
 
