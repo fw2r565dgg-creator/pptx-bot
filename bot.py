@@ -67,18 +67,21 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "12"
+VERSION = "13"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
 
 LANGS = {
     "uk": {"button": "🇺🇦 Укр", "prompt": "Ukrainian", "quiz": "Контрольні запитання",
-           "fact": "Цікавий факт", "thanks": "Дякуємо за увагу!", "answers": "Відповіді"},
+           "fact": "Цікавий факт", "thanks": "Дякуємо за увагу!", "answers": "Відповіді",
+           "intro": "Вступ", "conclusion": "Висновок: що ми зрозуміли", "facts": "Цікаві факти"},
     "ru": {"button": "🇷🇺 Рус", "prompt": "Russian", "quiz": "Контрольные вопросы",
-           "fact": "Интересный факт", "thanks": "Спасибо за внимание!", "answers": "Ответы"},
+           "fact": "Интересный факт", "thanks": "Спасибо за внимание!", "answers": "Ответы",
+           "intro": "Введение", "conclusion": "Вывод: что мы поняли", "facts": "Интересные факты"},
     "en": {"button": "🇬🇧 EN", "prompt": "English", "quiz": "Review Questions",
-           "fact": "Fun fact", "thanks": "Thank you for your attention!", "answers": "Answers"},
+           "fact": "Fun fact", "thanks": "Thank you for your attention!", "answers": "Answers",
+           "intro": "Introduction", "conclusion": "Conclusion: what we learned", "facts": "Fun facts"},
 }
 
 # фон, карточка, акцент, текст, приглушённый текст, плашка факта
@@ -171,7 +174,8 @@ def lang_info(code: str) -> dict:
     if code in LANGS:
         return LANGS[code]
     # Другой язык: подписи переведёт Gemini
-    return {"button": f"🌐 {code}", "prompt": code, "quiz": "", "fact": "", "thanks": "", "answers": ""}
+    return {"button": f"🌐 {code}", "prompt": code, "quiz": "", "fact": "", "thanks": "", "answers": "",
+            "intro": "", "conclusion": "", "facts": ""}
 
 
 # названия для меню
@@ -254,6 +258,9 @@ class DeckModel(BaseModel):
     fact_label: str
     answers_label: str
     thanks: str
+    intro_label: str
+    conclusion_label: str
+    facts_label: str
     slides: list[SlideModel]
     quiz: list[QuizItem]
 
@@ -414,8 +421,23 @@ def wants_quiz(details: str, topic: str = "") -> bool:
     return bool(re.search(asked, low) or re.search(in_topic, topic.lower()))
 
 
+def facts_mode(details: str) -> str:
+    """"" = без фактов, "slides" = на слайдах, "end" = отдельным слайдом в конце."""
+    low = details.lower()
+    if "факт" not in low and "fact" not in low:
+        return ""
+    if re.search(r"(\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне добавляй|"
+                 r"\bне додавай|\bno)\s+(\w+\s+)?(факт|\w*\s*fact)", low):
+        return ""
+    end = r"(в конц\w*|в кінц\w*|наприкінц\w*|at the end)"
+    word = r"(факт|fact)"
+    if re.search(f"{end}[^.,;|]*{word}|{word}[^.,;|]*{end}", low):
+        return "end"
+    return "slides"
+
+
 def build_prompt(topic: str, count: int, lang: str, details: str, quiz: bool,
-                 background: str, mood: str) -> str:
+                 background: str, mood: str, facts: bool = False) -> str:
     return f"""You write school-quality, engaging presentations.
 Topic (may be written in any language, may contain typos): {json.dumps(topic, ensure_ascii=False)}
 Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
@@ -430,11 +452,14 @@ Return JSON with:
 - background_match: false only if a background was requested and these drawings cannot show it
 - background_query: 1-3 ENGLISH words for the requested background, or empty
 - photo_mood: ONE English word for the requested photo mood {json.dumps(mood or "none", ensure_ascii=False)}, or empty
-- slides: EXACTLY {count} slides. The first introduces the topic{", the last is a conclusion" if count > 1 else ""}.
+- slides: EXACTLY {count} slides in a strict order: the FIRST is the introduction (what the topic is and why it matters),
+  the middle ones are the main part in logical order, the LAST is the conclusion: its bullets sum up what we learned
+  from the main part, with no new information. Never put anything after the conclusion.
   Each: heading (max 7 words), lead (1 sentence), bullets (3-4 full informative sentences, max 20 words each),
-  fact (1 surprising true fact, max 22 words), image_query (2-3 ENGLISH words for a stock photo search).
+  fact ({"1 surprising true fact, max 22 words" if facts else "empty string, no facts anywhere"}), image_query (2-3 ENGLISH words for a stock photo search).
 - quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list"}
 - quiz_heading, fact_label, answers_label, thanks: short labels in {lang}.
+- intro_label ("Introduction"), conclusion_label ("Conclusion: what we learned"), facts_label ("Fun facts"), in {lang}.
 Use only facts you are sure about. No markdown. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
 
@@ -443,11 +468,13 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
                         background: str = "", mood: str = "", color: str = "") -> dict:
     lang = lang_info(lang_code)
     quiz_on = total >= 3 and wants_quiz(details, topic)
-    count = total - 1 - int(quiz_on)  # минус титульный и слайд с вопросами
+    facts = facts_mode(details)
+    # минус титульный и слайды в конце; вступление, основная часть и вывод есть всегда
+    count = max(total - 1 - int(quiz_on) - int(facts == "end"), min(3, total - 1))
 
     mood = mood or find_mood(details)
     prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on,
-                          background, MOODS[mood][1] if mood in MOODS else mood)
+                          background, MOODS[mood][1] if mood in MOODS else mood, bool(facts))
     data = await gemini.ask(prompt)
     slides = normalize_slides(data)
 
@@ -501,7 +528,19 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
         # такого рисунка нет: поищем картинку для фона в интернете
         background_query = clean(data.get("background_query"), 60)
 
+    slides = slides[:count]
+    end_facts = []
+    if facts == "end":
+        end_facts = [sl["fact"] for sl in slides if sl["fact"]][:5]
+    if facts != "slides":
+        for sl in slides:
+            sl["fact"] = ""
+    if len(slides) > 1:
+        slides[0]["heading"] = lang["intro"] or clean(data.get("intro_label"), 40) or "Introduction"
+        slides[-1]["heading"] = lang["conclusion"] or clean(data.get("conclusion_label"), 60) or "Conclusion"
+
     return {
+        "end_facts": end_facts,
         "bright": bright,
         "plain": plain,
         "background_query": background_query,
@@ -511,9 +550,10 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
         "subtitle": clean(data.get("subtitle"), 160),
         "theme": theme if theme in THEMES else "light",
         "icons": icons,
-        "slides": slides[:count],
+        "slides": slides,
         "quiz": quiz[:4],
         "labels": {
+            "facts": lang["facts"] or clean(data.get("facts_label"), 40) or "Fun facts",
             "quiz": lang["quiz"] or clean(data.get("quiz_heading"), 60) or "Quiz",
             "fact": lang["fact"] or clean(data.get("fact_label"), 30) or "Fact",
             "answers": lang["answers"] or clean(data.get("answers_label"), 30) or "Answers",
@@ -1000,7 +1040,8 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
-    total = 1 + len(deck["slides"]) + int(bool(deck["quiz"]))
+    end_facts = deck.get("end_facts") or []
+    total = 1 + len(deck["slides"]) + int(bool(end_facts)) + int(bool(deck["quiz"]))
     seed = random.randrange(10**6)
 
     backgrounds: dict[tuple, bytes] = {}
@@ -1042,7 +1083,7 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
             add_text(s, 0.95, y, width, 0.85, [item["lead"]],
                      fit_size([item["lead"]], width - 0.2, 0.75, 19, 13), muted, italic=True)
             y += 0.95
-        last_thanks = thanks and not deck["quiz"] and i == len(deck["slides"]) - 1
+        last_thanks = thanks and not deck["quiz"] and not end_facts and i == len(deck["slides"]) - 1
         bottom = 5.55 if item["fact"] or last_thanks else 6.8
         bullets = [f"• {b}" for b in item["bullets"]]
         add_text(s, 0.95, y, width, bottom - y, bullets,
@@ -1056,6 +1097,14 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
                      bold=True, anchor=MSO_ANCHOR.MIDDLE)
         if last_thanks:
             add_text(s, 0.95, 6.65, 11.45, 0.4, [labels["thanks"]], 16, accent, bold=True, align=PP_ALIGN.CENTER)
+
+    if end_facts:
+        s = new_slide()
+        header(s, total - int(bool(deck["quiz"])), labels["facts"])
+        lines = [f"• {f}" for f in end_facts]
+        add_text(s, 1.0, 1.9, 11.3, 4.2, lines, fit_size(lines, 11.1, 4.0, 24, 14, gap=16), fg, gap=16)
+        if thanks and labels["thanks"] and not deck["quiz"]:
+            add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
 
     # Контрольные вопросы, ответы в заметках докладчика
     if deck["quiz"]:
@@ -1352,7 +1401,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         try:
             status = await message.answer(f"Собираю презентацию: {topic[:200]} (слайдов: {count})…")
             deck, photos, data, pdf = await asyncio.wait_for(build(), BUILD_TIMEOUT)
-            slides_total = 1 + len(deck["slides"]) + int(bool(deck["quiz"]))
+            slides_total = 1 + len(deck["slides"]) + int(bool(deck["end_facts"])) + int(bool(deck["quiz"]))
             got = sum(p is not None for p in photos)
             if pdf:
                 await message.answer_document(
