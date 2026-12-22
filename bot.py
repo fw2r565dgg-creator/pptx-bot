@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "15"
+VERSION = "16"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -437,6 +437,29 @@ def wants_answers(details: str) -> bool:
     return bool(re.search(r"ответ|відповід|answer", low))
 
 
+# для кого презентация: проверяем по порядку
+AUDIENCES = (
+    ("kids", r"для\s+(маленьк|малюк|малыш|малят|діточ|діток|деток|дітей|детей|дошкіл|дошколь|"
+             r"перш\w+\s+клас|перв\w+\s+класс|[1-4][\s-]*(го\s+|х\s+)?клас)|садоч|детск\w+\s+сад|for (little )?kids"),
+    ("work", r"для\s+(роботи|работы|офіс|офис)|на\s+(роботу|работу|роботі|работе)\b|нарад|совещани|for work"),
+    ("school", r"школ|шкіл|урок|\bклас(с)?(і|у|е|а|и|ы|ом|ів|ов)?\b|універ|универ|інститут|институт|коледж|колледж|school"),
+)
+AUDIENCE_PROMPTS = {
+    "kids": "Little children. Very simple words, warm and playful tone, 2-3 bullets per slide, "
+            "each at most 10 words. No hard terms.",
+    "school": "A school student presenting to a class. Calm and neat, clear language a pupil would really say, "
+              "3 bullets per slide, each at most 15 words.",
+    "work": "Adults at work. Restrained, businesslike and concrete, no childish phrases, "
+            "3 bullets per slide, each at most 16 words.",
+    "": "General audience, clear language.",
+}
+
+
+def find_audience(text: str) -> str:
+    low = text.lower()
+    return next((kind for kind, pattern in AUDIENCES if re.search(pattern, low)), "")
+
+
 def facts_mode(details: str) -> str:
     """"" = без фактов, "slides" = на слайдах, "end" = отдельным слайдом в конце."""
     low = details.lower()
@@ -476,6 +499,11 @@ Return JSON with:
 - quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list"}
 - quiz_heading, fact_label, answers_label, thanks: short labels in {lang}.
 - intro_label ("Introduction"), conclusion_label ("Conclusion: what we learned"), facts_label ("Fun facts"), in {lang}.
+Audience and style (this overrides the bullet counts and lengths above):
+{AUDIENCE_PROMPTS[find_audience(topic + " | " + details)]}
+image_query rules: show the OBJECT or PLACE the slide is about (for example "football ball grass",
+"game controller desk"). Never ask for portraits or random people. For the introduction and conclusion
+use the main subjects of the presentation, not words like "hobby" or "summary".
 Use only facts you are sure about. No markdown. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
 
@@ -532,6 +560,13 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
         bright = False
         if not explicit:
             theme = "business"
+    audience = find_audience(topic + " | " + details)
+    if audience in ("school", "work"):  # сдержанно, без детских рисунков
+        strict = True
+        if not explicit and not bright:
+            theme = "business"
+    elif audience == "kids" and not strict and not explicit:
+        theme, bright = "bright", True
     if color in THEMES:  # выбор в меню важнее всего
         theme, bright = color, color == "bright"
     # рисунки, выбранные в меню, оставляем даже в деловом стиле
@@ -1313,7 +1348,8 @@ GREETING = (
     "💡 Нужны факты? Напиши: Космос, в конце интересные факты\n"
     "❓ Нужны вопросы? Напиши: Космос | с вопросами в конце\n"
     "✅ Нужен слайд с ответами? Напиши: Космос | с вопросами и ответами\n"
-    "🙏 Нужна благодарность? Напиши: Космос, спасибо за внимание\n\n"
+    "🙏 Нужна благодарность? Напиши: Космос, спасибо за внимание\n"
+    "🎯 Для кого? Добавь: для школы, для работы или для маленьких деток\n\n"
     "Жду твою тему! 🚀"
 )
 
@@ -1456,7 +1492,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
                                               size=(1600, 900)))[0]
             queries = [sl["image_query"] for sl in deck["slides"]]
-            photos = await fetch_photos(queries + queries[:1],  # последнее фото для титула
+            photos = await fetch_photos(queries + (queries[1:2] or queries[:1]),  # последнее фото для титула
                                        
                                         deck["mood_word"], deck["mood"], bright=deck["bright"])
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
