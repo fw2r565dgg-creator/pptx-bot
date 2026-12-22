@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "16"
+VERSION = "17"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -504,6 +504,8 @@ Audience and style (this overrides the bullet counts and lengths above):
 image_query rules: show the OBJECT or PLACE the slide is about (for example "football ball grass",
 "game controller desk"). Never ask for portraits or random people. For the introduction and conclusion
 use the main subjects of the presentation, not words like "hobby" or "summary".
+Avoid empty general phrases: on every main slide at least one bullet gives a concrete, everyday example.
+image_query must name things a camera can see, never abstract words like "management" or "strategy".
 Use only facts you are sure about. No markdown. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
 
@@ -938,7 +940,12 @@ async def search_photos(session: ClientSession, query: str, kind: str = "photo")
         data = await get_json("https://pixabay.com/api/", params={
             "key": PIXABAY_API_KEY, "q": query[:100], "image_type": kind,
             "orientation": "horizontal", "safesearch": "true", "per_page": "8"})
-        urls = [h["largeImageURL"] for h in data.get("hits", []) if h.get("largeImageURL")]
+        bad = ["mockup", "mock up", "blank", "template", "empty frame"]
+        if not re.search(r"money|dollar|cash|coin|bank", query, flags=re.I):
+            bad += ["dollar", "money", "cash"]
+        hits = [h for h in data.get("hits", []) if h.get("largeImageURL")]
+        good = [h for h in hits if not any(w in str(h.get("tags", "")).lower() for w in bad)]
+        urls = [h["largeImageURL"] for h in good or hits]
         if urls:
             return urls
     if PEXELS_API_KEY:
@@ -1145,13 +1152,13 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
         y = 1.7
         if item["lead"]:
             add_text(s, 0.95, y, width, 0.85, [item["lead"]],
-                     fit_size([item["lead"]], width - 0.2, 0.75, 19, 13), muted, italic=True)
+                     fit_size([item["lead"]], width - 0.2, 0.75, 20, 13), muted, italic=True)
             y += 0.95
         last_thanks = thanks and not deck["quiz"] and not end_facts and i == len(deck["slides"]) - 1
         bottom = 5.55 if item["fact"] or last_thanks else 6.8
         bullets = [f"• {b}" for b in item["bullets"]]
         add_text(s, 0.95, y, width, bottom - y, bullets,
-                 fit_size(bullets, width - 0.2, bottom - y - 0.1, 22, 12, gap=8), fg, gap=8)
+                 fit_size(bullets, width - 0.2, bottom - y - 0.1, 26, 12, gap=14), fg, gap=14)
         if photo:
             s.shapes.add_picture(io.BytesIO(photo), Inches(7.85), Inches(1.75), Inches(4.5), Inches(3.91))
         if item["fact"]:
