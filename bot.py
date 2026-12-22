@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "17"
+VERSION = "18"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -460,6 +460,46 @@ def find_audience(text: str) -> str:
     return next((kind for kind, pattern in AUDIENCES if re.search(pattern, low)), "")
 
 
+def wants_background(details: str) -> bool:
+    low = details.lower()
+    if re.search(r"без\s+(\w+\s+)?(фон|малюнк|рисунк)", low):
+        return False
+    return bool(re.search(r"\b(був|була|был|была|с|з|із|зі|добав\w*|дода\w*|нужен|потрібен|сделай|зроби|хочу)"
+                          r"\s+(\w+\s+)?(фон|малюнк|рисунк)", low))
+
+
+# ── зміни в готовій презентації ──
+CHANGE_WORDS = (r"^\s*(поменя|помін|измени|зміни|передела|перероби|переделай|исправ|виправ|добав|додай|дописа|"
+                r"допиши|убери|прибери|удали|видали|замени|заміни|сократи|скороти|change|add|remove|replace|"
+                r"(сделай|зроби)(?!\s+(\w+\s+)?презентац))")
+TOPICS_OF_WISH = (r"факт", r"вопрос|запитан|питан|тест|вікторин|викторин", r"спасибо|дякую|подяк",
+                  r"ответ|відповід", r"тёмн|темн|зел[её]н|розов|рожев|оранж|тепл|светл|світл|ярк|яскрав",
+                  r"фон|малюнк|рисунк", r"школ|клас|робот|работ|деток|діток|дітей|детей")
+
+
+def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
+    """Нові побажання замінюють старі на ту саму тему."""
+    new = re.sub(r"(?i)\b(убери|прибери|удали|видали|remove)\s+(?=(\w+\s+)?(факт|вопрос|запитан|питан|"
+                 r"спасибо|дякую|подяк|ответ|відповід|фон|малюнк|рисунк))", "без ", change)
+    parts = [part for part in old_details.split(" | ") if part and not any(
+        re.search(t, part.lower()) and re.search(t, new.lower()) for t in TOPICS_OF_WISH)]
+    details = " | ".join([new] + parts)[:MAX_DETAILS_LEN]
+    number = re.search(r"(\d{1,2})\s*(слайд|slide)", change, flags=re.I)
+    if number:
+        count = int(number.group(1))
+    else:
+        low = change.lower()
+        if re.search(r"(добав|додай|add)[^.,;]*(слайд|slide)", low):
+            count += 1
+        elif re.search(r"(убери|прибери|удали|видали|remove)[^.,;]*(слайд|slide)", low):
+            count -= 1
+        else:  # новий слайд із фактами чи питаннями не забирає місце в основної частини
+            old = " | ".join(part for part in old_details.split(" | ") if part)
+            count += int(facts_mode(details) == "end") - int(facts_mode(old) == "end")
+            count += int(wants_quiz(details)) - int(wants_quiz(old))
+    return details, max(MIN_SLIDES, min(MAX_SLIDES, count))
+
+
 def facts_mode(details: str) -> str:
     """"" = без фактов, "slides" = на слайдах, "end" = отдельным слайдом в конце."""
     low = details.lower()
@@ -511,7 +551,8 @@ so never mention design wishes in the text."""
 
 
 async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, details: str,
-                        background: str = "", mood: str = "", color: str = "") -> dict:
+                        background: str = "", mood: str = "", color: str = "",
+                        previous: str = "", change: str = "") -> dict:
     lang = lang_info(lang_code)
     quiz_on = total >= 3 and wants_quiz(details, topic)
     facts = facts_mode(details)
@@ -522,6 +563,12 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
     mood = mood or find_mood(details)
     prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on,
                           background, MOODS[mood][1] if mood in MOODS else mood, bool(facts))
+    if change:
+        prompt += f"""
+This is a REVISION of an existing presentation. Previous version: {previous}
+The user now asks: {json.dumps(change, ensure_ascii=False)}
+Apply exactly this change and include any information the user gives about it. Keep all other titles,
+sentences and image_query values word for word."""
     data = await gemini.ask(prompt)
     slides = normalize_slides(data)
 
@@ -571,8 +618,8 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
         theme, bright = "bright", True
     if color in THEMES:  # выбор в меню важнее всего
         theme, bright = color, color == "bright"
-    # рисунки, выбранные в меню, оставляем даже в деловом стиле
-    plain = (strict or theme == "business") and not background
+    # рисунки, выбранные в меню или заказанные словами, оставляем и в сдержанном стиле
+    plain = (strict or theme == "business") and not background and not wants_background(details)
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
@@ -600,6 +647,8 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     return {
         "end_facts": end_facts,
+        "raw": json.dumps({k: data.get(k) for k in ("title", "subtitle", "slides", "quiz")},
+                          ensure_ascii=False)[:20000],
         "answers_slide": answers_on,
         "bright": bright,
         "plain": plain,
@@ -902,7 +951,7 @@ def make_background(theme: str, icons: list[str], seed: int, card: tuple,
         for col in range(12):
             size = rnd.randint(72, 100)
             tile = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-            color = accent + (125,)
+            color = accent + (70 if theme == "business" else 125,)
             if theme == "bright":  # разноцветные и насыщенные рисунки
                 color = hex_rgb(BRIGHT_DOODLES[order % len(BRIGHT_DOODLES)]) + (235,)
             ICONS[icons[order % len(icons)]](Pen(ImageDraw.Draw(tile), color, size / 100))
@@ -940,7 +989,8 @@ async def search_photos(session: ClientSession, query: str, kind: str = "photo")
         data = await get_json("https://pixabay.com/api/", params={
             "key": PIXABAY_API_KEY, "q": query[:100], "image_type": kind,
             "orientation": "horizontal", "safesearch": "true", "per_page": "8"})
-        bad = ["mockup", "mock up", "blank", "template", "empty frame"]
+        bad = ["mockup", "mock up", "blank", "template", "empty frame", "lettering", "quote",
+               "calendar", "new year", "2021", "2022", "2023"]
         if not re.search(r"money|dollar|cash|coin|bank", query, flags=re.I):
             bad += ["dollar", "money", "cash"]
         hits = [h for h in data.get("hits", []) if h.get("largeImageURL")]
@@ -1009,7 +1059,7 @@ def prepare_photo(raw: bytes, mood: str = "", size=(690, 600), bright: bool = Fa
 
 async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
                        kind: str = "photo", size=(690, 600),
-                       bright: bool = False) -> list[bytes | None]:
+                       bright: bool = False, skip: set | None = None) -> list[bytes | None]:
     """По одному разному фото на слайд. Если фото нет, слайд просто будет без него."""
     photos: list[bytes | None] = [None] * len(queries)
     used: set[str] = set()
@@ -1038,6 +1088,8 @@ async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
                         log.warning("Фото не скачалось: %s", type(exc).__name__)
                         continue
                     photos[i] = await asyncio.to_thread(prepare_photo, raw, mood, size, bright)
+                    if photos[i] and skip and photos[i] in skip:
+                        photos[i] = None  # просили інші фото
                     if photos[i]:
                         return
 
@@ -1357,6 +1409,7 @@ GREETING = (
     "✅ Нужен слайд с ответами? Напиши: Космос | с вопросами и ответами\n"
     "🙏 Нужна благодарность? Напиши: Космос, спасибо за внимание\n"
     "🎯 Для кого? Добавь: для школы, для работы или для маленьких деток\n\n"
+    "✏️ После отправки можно написать: поменяй …, добавь …, убери …\n\n"
     "Жду твою тему! 🚀"
 )
 
@@ -1365,6 +1418,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
     dp = Dispatcher()
     awaiting: dict[int, str] = {}
     busy: set[int] = set()
+    last: dict[int, dict] = {}  # остання презентація кожного користувача
     prompts = {
         "slides": f"Напиши число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
         "lang": "Напиши язык:",
@@ -1473,7 +1527,13 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 
     async def make_presentation(message: Message, text: str, s: Settings):
         uid = message.from_user.id
-        topic, count, details = parse_request(text, s)
+        prev = last.get(uid)
+        change = text[:1500] if prev and re.match(CHANGE_WORDS, text, flags=re.I) else ""
+        if change:
+            topic = prev["topic"]
+            details, count = merge_change(prev["details"], change, prev["count"])
+        else:
+            topic, count, details = parse_request(text, s)
         if not topic:
             await message.answer("Напиши тему презентации.")
             return
@@ -1493,15 +1553,30 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 await asyncio.sleep(5)
 
         async def build():
-            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood, color)
+            deck = await generate_deck(gemini, topic, count, lang_code, details, bg_wish, mood, color,
+                                       prev["raw"] if change else "", change)
             picture = None
             if deck["background_query"]:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
                                               size=(1600, 900)))[0]
             queries = [sl["image_query"] for sl in deck["slides"]]
-            photos = await fetch_photos(queries + (queries[1:2] or queries[:1]),  # последнее фото для титула
-                                       
-                                        deck["mood_word"], deck["mood"], bright=deck["bright"])
+            queries += queries[1:2] or queries[:1]  # останнє фото для титулу
+            new_photos = bool(re.search(r"фото|картин|зображен|изображен|photo", change, flags=re.I))
+            old = list(prev["photos"]) if change and not new_photos else []
+            photos = []
+            for query in queries:  # незмінні слайди зберігають свої фото
+                found = next((item for item in old if item[0] == query and item[1]), None)
+                if found:
+                    old.remove(found)
+                photos.append(found[1] if found else None)
+            missing = [i for i, photo in enumerate(photos) if photo is None]
+            if missing:
+                skip = {item[1] for item in prev["photos"]} if new_photos and prev else set()
+                fetched = await fetch_photos([queries[i] for i in missing], deck["mood_word"],
+                                             deck["mood"], bright=deck["bright"], skip=skip)
+                for i, photo in zip(missing, fetched):
+                    photos[i] = photo
+            deck["photo_cache"] = list(zip(queries, photos))
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
             pdf = None
             if FONTS:
@@ -1523,7 +1598,10 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                     caption="PDF для просмотра: открывается сразу")
             await message.answer_document(
                 BufferedInputFile(data, filename=file_name(deck["title"])),
-                caption=f"{deck['title']}\nСлайдов: {slides_total} · фото: {got}")
+                caption=f"{deck['title']}\nСлайдов: {slides_total} · фото: {got}\n"
+                        "Хочешь изменить? Напиши, например: добавь слайд про … / поменяй фото / убери факты")
+            last[uid] = {"topic": topic, "count": count, "details": details, "raw": deck["raw"],
+                         "photos": deck["photo_cache"]}
         except UserError as exc:
             await message.answer(str(exc))
         except asyncio.TimeoutError:
