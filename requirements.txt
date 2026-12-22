@@ -1,5 +1,10 @@
-aiogram
-google-genai
-python-pptx
+aiogram>=3.13,<4
+google-genai>=2,<4
+python-pptx>=1.0,<2
 python-dotenv
 aiohttp
+Pillow>=11,<14
+lxml>=5
+fonts
+font-roboto
+psycopg[binary]
