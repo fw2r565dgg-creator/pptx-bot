@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "13"
+VERSION = "15"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -421,10 +421,26 @@ def wants_quiz(details: str, topic: str = "") -> bool:
     return bool(re.search(asked, low) or re.search(in_topic, topic.lower()))
 
 
+def wants_thanks(details: str) -> bool:
+    """«Спасибо за внимание» только по просьбе."""
+    low = details.lower()
+    if re.search(r"(без|не надо|не нужно|не треба|no)\s+(спасибо|благодарност|подяк|дякую|thank)", low):
+        return False
+    return bool(re.search(r"спасибо|дякую|увагу|за внимание|thank|danke", low))
+
+
+def wants_answers(details: str) -> bool:
+    """Отдельный слайд с ответами только по просьбе."""
+    low = details.lower()
+    if re.search(r"(без|не надо|не нужн\w*|не треба|no)\s+(ответ|відповід|answer)", low):
+        return False
+    return bool(re.search(r"ответ|відповід|answer", low))
+
+
 def facts_mode(details: str) -> str:
     """"" = без фактов, "slides" = на слайдах, "end" = отдельным слайдом в конце."""
     low = details.lower()
-    if "факт" not in low and "fact" not in low:
+    if not re.search(r"факт(?!ор)|\bfacts?\b", low):
         return ""
     if re.search(r"(\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне добавляй|"
                  r"\bне додавай|\bno)\s+(\w+\s+)?(факт|\w*\s*fact)", low):
@@ -470,7 +486,8 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
     quiz_on = total >= 3 and wants_quiz(details, topic)
     facts = facts_mode(details)
     # минус титульный и слайды в конце; вступление, основная часть и вывод есть всегда
-    count = max(total - 1 - int(quiz_on) - int(facts == "end"), min(3, total - 1))
+    answers_on = quiz_on and wants_answers(details)
+    count = max(total - 1 - int(quiz_on) - int(answers_on) - int(facts == "end"), min(3, total - 1))
 
     mood = mood or find_mood(details)
     prompt = build_prompt(topic, count, lang["prompt"], details, quiz_on,
@@ -480,7 +497,12 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     if len(slides) < count:  # одна повторная попытка, и берём лучший вариант
         log.info("Получено %d слайдов из %d, прошу ещё раз", len(slides), count)
-        second = await gemini.ask(prompt)
+        try:
+            second = await gemini.ask(prompt)
+        except UserError:
+            if not slides:
+                raise
+            second = {}
         second_slides = normalize_slides(second)
         if len(second_slides) > len(slides):
             data, slides = second, second_slides
@@ -541,6 +563,7 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 
     return {
         "end_facts": end_facts,
+        "answers_slide": answers_on,
         "bright": bright,
         "plain": plain,
         "background_query": background_query,
@@ -1036,12 +1059,13 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
                background: bytes | None = None) -> bytes:
     theme, labels = deck["theme"], deck["labels"]
     _, _, accent, fg, muted, fact_bg = THEMES[theme]
-    thanks = bool(re.search(r"спасибо|дякую|увагу|за внимание|thank|danke", details.lower()))
+    thanks = wants_thanks(details)
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     end_facts = deck.get("end_facts") or []
-    total = 1 + len(deck["slides"]) + int(bool(end_facts)) + int(bool(deck["quiz"]))
+    answers_slide = bool(deck["quiz"]) and deck.get("answers_slide", False)
+    total = 1 + len(deck["slides"]) + int(bool(end_facts)) + int(bool(deck["quiz"])) + int(answers_slide)
     seed = random.randrange(10**6)
 
     backgrounds: dict[tuple, bytes] = {}
@@ -1060,11 +1084,16 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
     # Титульный слайд
     s = new_slide((0.9, 1.3, 12.4, 6.2))
     add_box(s, 1.5, 1.9, 1.5, 0.1, accent)
-    add_text(s, 1.4, 2.15, 10.5, 2.3, [deck["title"]],
-             fit_size([deck["title"]], 10.3, 2.2, 48, 28), fg, bold=True, anchor=MSO_ANCHOR.MIDDLE)
+    count = len(deck["slides"])
+    cover = photos[count] if len(photos) > count else None
+    wide = 6.1 if cover else 10.5
+    add_text(s, 1.4, 2.15, wide, 2.3, [deck["title"]],
+             fit_size([deck["title"]], wide - 0.2, 2.2, 48, 24), fg, bold=True, anchor=MSO_ANCHOR.MIDDLE)
     if deck["subtitle"]:
-        add_text(s, 1.4, 4.6, 10.5, 1.2, [deck["subtitle"]],
-                 fit_size([deck["subtitle"]], 10.3, 1.1, 22, 16), muted)
+        add_text(s, 1.4, 4.6, wide, 1.2, [deck["subtitle"]],
+                 fit_size([deck["subtitle"]], wide - 0.2, 1.1, 22, 14), muted)
+    if cover:
+        s.shapes.add_picture(io.BytesIO(cover), Inches(7.7), Inches(1.8), Inches(4.5), Inches(3.91))
 
     def header(slide, number: int, heading: str):
         add_box(slide, 0.95, 0.72, 0.12, 0.72, accent)
@@ -1100,23 +1129,33 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
 
     if end_facts:
         s = new_slide()
-        header(s, total - int(bool(deck["quiz"])), labels["facts"])
+        header(s, total - int(bool(deck["quiz"])) - int(answers_slide), labels["facts"])
         lines = [f"• {f}" for f in end_facts]
         add_text(s, 1.0, 1.9, 11.3, 4.2, lines, fit_size(lines, 11.1, 4.0, 24, 14, gap=16), fg, gap=16)
         if thanks and labels["thanks"] and not deck["quiz"]:
             add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
 
-    # Контрольные вопросы, ответы в заметках докладчика
+    # Контрольные вопросы и отдельный слайд с ответами
     if deck["quiz"]:
         s = new_slide()
-        header(s, total, labels["quiz"])
+        header(s, total - int(answers_slide), labels["quiz"])
         questions = [f"{n}. {q['question']}" for n, q in enumerate(deck["quiz"], 1)]
         add_text(s, 1.0, 1.9, 11.3, 4.2, questions,
                  fit_size(questions, 11.1, 4.0, 26, 15, gap=18), fg, gap=18)
-        if thanks and labels["thanks"]:
-            add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
-        s.notes_slide.notes_text_frame.text = labels["answers"] + ":\n" + "\n".join(
-            f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1))
+
+        if answers_slide:
+            s = new_slide()
+            header(s, total, labels["answers"])
+            answers = [f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1)]
+            add_text(s, 1.0, 1.9, 11.3, 4.2, answers,
+                     fit_size(answers, 11.1, 4.0, 26, 15, gap=18), fg, gap=18)
+            if thanks and labels["thanks"]:
+                add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
+        else:  # ответы только в заметках докладчика
+            if thanks and labels["thanks"]:
+                add_text(s, 1.0, 6.25, 11.3, 0.6, [labels["thanks"]], 22, accent, bold=True, align=PP_ALIGN.CENTER)
+            s.notes_slide.notes_text_frame.text = labels["answers"] + ":\n" + "\n".join(
+                f"{n}. {q['answer']}" for n, q in enumerate(deck["quiz"], 1))
 
     out = io.BytesIO()
     prs.save(out)
@@ -1230,6 +1269,22 @@ def build_pdf(pptx_data: bytes) -> bytes:
 # ───────────────────────── Бот ─────────────────────────
 
 
+def split_wishes(main: str) -> tuple[str, str]:
+    """Отделяет просьбу о фактах, написанную вместе с темой."""
+    start = (r"[,;.]\s*|\s+(?=(?:и|та|а|также|також|с|со|з|із|зі|без|добавь|додай|with|without|and|add|"
+             r"в конце|в кінці|наприкінці|интересн\w*|цікав\w*|спасибо|дякую)\b)")
+    wish = (r"(?:(?:и|та|а|также|також|с|со|з|із|зі|with|and|в конце|в кінці|наприкінці|at the end)\s+)*"
+            r"(?:(?:добавь|додай|add|без|without)\s+(?:\w+\s+)?(?:факт|fact)"
+            r"|(?:интересн|цікав|interesting|fun)\w*\s+(?:факт|fact)"
+            r"|(?:факт\w*|facts?)\s+(?:в конце|в кінці|наприкінці|at the end)"
+            r"|(?:спасибо|дякую)\s+за\s+(?:внимание|увагу))")
+    for m in re.finditer(start, main, flags=re.I):
+        head, tail = main[:m.start()], main[m.end():]
+        if head.strip() and re.match(wish, tail, flags=re.I):
+            return head, tail
+    return main, ""
+
+
 def parse_request(text: str, s: Settings) -> tuple[str, int, str]:
     """«Коты на 8 слайдов | коротко» → тема, число слайдов, пожелания."""
     main, _, inline = text[:MAX_TOPIC_LEN].partition("|")
@@ -1239,14 +1294,28 @@ def parse_request(text: str, s: Settings) -> tuple[str, int, str]:
     if match:
         count = int(match.group(1))
         main = main[:match.start()] + " " + main[match.end():]
+    main, extra = split_wishes(main)
     topic = re.sub(r"\s+", " ", main).strip(" .,!?;:-")
-    details = " | ".join(p for p in (s.details, inline.strip()) if p)[:MAX_DETAILS_LEN]
+    details = " | ".join(p for p in (s.details, extra.strip(), inline.strip()) if p)[:MAX_DETAILS_LEN]
     return topic, max(MIN_SLIDES, min(MAX_SLIDES, count)), details
 
 
 def file_name(title: str) -> str:
     name = re.sub(r"[^\w-]+", "_", title).strip("_")[:50]
     return f"{name or 'presentation'}.pptx"
+
+
+GREETING = (
+    "👋 Привет! Я делаю презентации.\n\n"
+    "📝 Просто напиши тему, например: Космос\n"
+    "⚙️ Кнопками ниже выбери количество слайдов, язык, цвета, фон и фото.\n\n"
+    "📚 Структура: вступление → основная часть → вывод.\n"
+    "💡 Нужны факты? Напиши: Космос, в конце интересные факты\n"
+    "❓ Нужны вопросы? Напиши: Космос | с вопросами в конце\n"
+    "✅ Нужен слайд с ответами? Напиши: Космос | с вопросами и ответами\n"
+    "🙏 Нужна благодарность? Напиши: Космос, спасибо за внимание\n\n"
+    "Жду твою тему! 🚀"
+)
 
 
 def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
@@ -1266,7 +1335,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
     async def start(message: Message):
         uid = message.from_user.id
         awaiting.pop(uid, None)
-        await message.answer(f"Готов к сборке презентаций (версия {VERSION}). Выбери параметры или отправь тему.",
+        await message.answer(f"{GREETING}\n\nВерсия {VERSION}",
                              reply_markup=keyboard(store.get(uid)))
 
     @dp.message(Command("check"))
@@ -1386,7 +1455,9 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             if deck["background_query"]:
                 picture = (await fetch_photos([deck["background_query"]], kind="illustration",
                                               size=(1600, 900)))[0]
-            photos = await fetch_photos([sl["image_query"] for sl in deck["slides"]],
+            queries = [sl["image_query"] for sl in deck["slides"]]
+            photos = await fetch_photos(queries + queries[:1],  # последнее фото для титула
+                                       
                                         deck["mood_word"], deck["mood"], bright=deck["bright"])
             data = await asyncio.to_thread(build_pptx, deck, photos, details, picture)
             pdf = None
@@ -1401,7 +1472,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
         try:
             status = await message.answer(f"Собираю презентацию: {topic[:200]} (слайдов: {count})…")
             deck, photos, data, pdf = await asyncio.wait_for(build(), BUILD_TIMEOUT)
-            slides_total = 1 + len(deck["slides"]) + int(bool(deck["end_facts"])) + int(bool(deck["quiz"]))
+            slides_total = 1 + len(deck["slides"]) + int(bool(deck["end_facts"])) + int(bool(deck["quiz"])) + int(bool(deck["quiz"]) and deck["answers_slide"])
             got = sum(p is not None for p in photos)
             if pdf:
                 await message.answer_document(
