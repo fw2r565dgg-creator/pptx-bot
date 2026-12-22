@@ -67,7 +67,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "18"
+VERSION = "19"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 300  # секунд на всю сборку
@@ -97,6 +97,26 @@ THEMES = {
 # слова, после которых фон чистый: без рисунков и лишних цветов
 STRICT_WORDS = (r"сдержан|стриман|делов|ділов|минимал|мінімал|строг|офиц|офіц|"
                 r"без (лишн|зайв|рисунк|малюнк|фон)|business|minimal|formal|professional")
+
+# спокойные стили для «сдержанно»: (фон, акцент, мягкий оттенок, плашка факта)
+CALM = {
+    "green": ("F7FAF8", "2F7D5B", "CDE6D8", "E6F2EC"),
+    "teal": ("F5FAFA", "1F7575", "C8E4E3", "E3F1F0"),
+    "blue": ("F6F9FC", "2D6090", "CDDEEE", "E5EEF7"),
+    "navy": ("F7F8FA", "1F3A5F", "D5DDE9", "E9EDF3"),
+    "brown": ("FBF8F3", "8C6239", "EBDCC6", "F4ECDF"),
+    "burgundy": ("FBF7F7", "8A3B4A", "EDD5DA", "F5E6E9"),
+    "purple": ("F9F7FC", "5E4B8B", "DED6EE", "EDE9F6"),
+}
+# цвет, который человек назвал сам
+CALM_WORDS = {
+    "green": r"зел[её]н|green", "teal": r"бирюз|бірюз|teal",
+    "blue": r"голуб|блакит|\bсин(ий|яя|ее|ие|ем|ей|юю|ьому|ій|я|є|і)\b|\bblue", "navy": r"navy",
+    "brown": r"коричн|бежев|brown|beige", "burgundy": r"бордо|burgundy",
+    "purple": r"фиолет|фіолет|сирен|purple",
+}
+# цвет из меню или темы → спокойный цвет
+CALM_FROM_THEME = {"green": "green", "light": "blue", "warm": "brown", "pink": "burgundy"}
 
 # настроение фото: надпись на кнопке и слово для поиска
 MOODS = {
@@ -250,6 +270,7 @@ class DeckModel(BaseModel):
     title: str
     subtitle: str
     theme: str
+    calm_color: str
     icons: list[str]
     background_match: bool
     background_query: str
@@ -473,7 +494,7 @@ CHANGE_WORDS = (r"^\s*(поменя|помін|измени|зміни|пере�
                 r"допиши|убери|прибери|удали|видали|замени|заміни|сократи|скороти|change|add|remove|replace|"
                 r"(сделай|зроби)(?!\s+(\w+\s+)?презентац))")
 TOPICS_OF_WISH = (r"факт", r"вопрос|запитан|питан|тест|вікторин|викторин", r"спасибо|дякую|подяк",
-                  r"ответ|відповід", r"тёмн|темн|зел[её]н|розов|рожев|оранж|тепл|светл|світл|ярк|яскрав",
+                  r"ответ|відповід", r"голуб|блакит|син(ий|яя|юю|ій)|бордо|фиолет|фіолет|бирюз|бірюз|коричн|бежев|тёмн|темн|зел[её]н|розов|рожев|оранж|тепл|светл|світл|ярк|яскрав",
                   r"фон|малюнк|рисунк", r"школ|клас|робот|работ|деток|діток|дітей|детей")
 
 
@@ -481,7 +502,11 @@ def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
     """Нові побажання замінюють старі на ту саму тему."""
     new = re.sub(r"(?i)\b(убери|прибери|удали|видали|remove)\s+(?=(\w+\s+)?(факт|вопрос|запитан|питан|"
                  r"спасибо|дякую|подяк|ответ|відповід|фон|малюнк|рисунк))", "без ", change)
-    parts = [part for part in old_details.split(" | ") if part and not any(
+    old_parts = []
+    for part in old_details.split(" | "):  # делим по запятым, но «без X, Y» не рвём
+        negated = re.search(r"\b(без|не|no|without)\b", part.lower())
+        old_parts += [part] if negated else re.split(r"\s*[,;.]\s*", part)
+    parts = [part for part in old_parts if part and not any(
         re.search(t, part.lower()) and re.search(t, new.lower()) for t in TOPICS_OF_WISH)]
     details = " | ".join([new] + parts)[:MAX_DETAILS_LEN]
     number = re.search(r"(\d{1,2})\s*(слайд|slide)", change, flags=re.I)
@@ -526,6 +551,8 @@ If the topic contains a false premise, correct it instead of repeating it.
 Return JSON with:
 - title, subtitle
 - theme: one of {", ".join(THEMES)} (fit the topic)
+- calm_color: one of {", ".join(CALM)}: the muted accent colour that best matches the topic
+  (for example nature or sport -> green, technology -> blue or teal, history -> brown, art -> purple)
 - icons: 4-6 background drawings, only from: {", ".join(ICONS)}
   Requested background: {json.dumps(background or "none, fit the topic", ensure_ascii=False)}
 - background_match: false only if a background was requested and these drawings cannot show it
@@ -568,7 +595,7 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
 This is a REVISION of an existing presentation. Previous version: {previous}
 The user now asks: {json.dumps(change, ensure_ascii=False)}
 Apply exactly this change and include any information the user gives about it. Keep all other titles,
-sentences and image_query values word for word."""
+sentences, image_query values and calm_color word for word."""
     data = await gemini.ask(prompt)
     slides = normalize_slides(data)
 
@@ -619,7 +646,16 @@ sentences and image_query values word for word."""
     if color in THEMES:  # выбор в меню важнее всего
         theme, bright = color, color == "bright"
     # рисунки, выбранные в меню или заказанные словами, оставляем и в сдержанном стиле
-    plain = (strict or theme == "business") and not background and not wants_background(details)
+    drawings = bool(re.search(r"рисун|малюн|значк|doodle", low)) and not re.search(
+        r"(без|убери|прибери|remove)\s+(\w+\s+)?(рисун|малюн|значк|doodle)", low)
+    # «сдержанно» = спокойный цветной стиль: не белый лист и не сетка значков
+    calm = ""
+    if (strict or theme == "business") and theme not in ("dark", "bright") and not background and not drawings:
+        named = next((c for c, words in CALM_WORDS.items() if re.search(words, low)), "")
+        chosen = color if color in THEMES else (theme if explicit else "")
+        suggested = str(data.get("calm_color") or "").lower()
+        calm = named or CALM_FROM_THEME.get(chosen) or (suggested if suggested in CALM else "green")
+    plain = strict and theme == "dark" and not background and not drawings
 
     icons = [i for i in data.get("icons") or [] if i in ICONS] or ["star", "book", "bulb", "pencil"]
     background_query = ""
@@ -647,11 +683,12 @@ sentences and image_query values word for word."""
 
     return {
         "end_facts": end_facts,
-        "raw": json.dumps({k: data.get(k) for k in ("title", "subtitle", "slides", "quiz")},
+        "raw": json.dumps({k: data.get(k) for k in ("title", "subtitle", "slides", "quiz", "calm_color")},
                           ensure_ascii=False)[:20000],
         "answers_slide": answers_on,
         "bright": bright,
         "plain": plain,
+        "calm": calm,
         "background_query": background_query,
         "mood": mood,
         "mood_word": MOODS[mood][1] if mood in MOODS else clean(data.get("photo_mood"), 30),
@@ -969,6 +1006,28 @@ def make_background(theme: str, icons: list[str], seed: int, card: tuple,
     return out.getvalue()
 
 
+def make_calm_background(name: str) -> bytes:
+    """Сдержанный фон: лёгкий оттенок, цветная полоса слева и мягкие круги в углах."""
+    bg, accent, soft, _ = (hex_rgb(c) for c in CALM[name])
+    img = Image.new("RGBA", (3200, 1800), bg + (255,))  # рисуем вдвое крупнее: края будут гладкими
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+
+    def circle(x, y, r, **style):
+        draw.ellipse([x - r, y - r, x + r, y + r], **style)
+
+    circle(3200, 1800, 620, fill=soft + (150,))
+    circle(3200, 1800, 760, outline=accent + (60,), width=6)
+    circle(3200, 0, 340, fill=soft + (120,))
+    circle(3200, 0, 430, outline=accent + (45,), width=5)
+    draw.rectangle([0, 0, 88, 1800], fill=accent + (255,))
+    draw.rectangle([88, 0, 128, 1800], fill=soft + (255,))
+    img.alpha_composite(layer)
+    out = io.BytesIO()
+    img.convert("RGB").resize((1280, 720), Image.Resampling.LANCZOS).save(out, "JPEG", quality=90, optimize=True)
+    return out.getvalue()
+
+
 # ───────────────────────── Фото ─────────────────────────
 
 
@@ -1153,6 +1212,10 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
                background: bytes | None = None) -> bytes:
     theme, labels = deck["theme"], deck["labels"]
     _, _, accent, fg, muted, fact_bg = THEMES[theme]
+    calm = deck.get("calm")
+    if calm:
+        _, accent, _, fact_bg = CALM[calm]
+        fg, muted = THEMES["business"][3:5]
     thanks = wants_thanks(details)
 
     prs = Presentation()
@@ -1169,9 +1232,11 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
         if deck.get("plain"):  # ровный фон без рисунков (прямоугольник виден и в PDF)
             add_box(slide, 0, 0, 13.333, 7.5, THEMES[theme][0])
             return slide
-        if card not in backgrounds:
-            backgrounds[card] = make_background(theme, deck["icons"], seed, card, background)
-        picture = backgrounds[card]
+        key = ("calm",) if calm else card
+        if key not in backgrounds:
+            backgrounds[key] = (make_calm_background(calm) if calm else
+                                make_background(theme, deck["icons"], seed, card, background))
+        picture = backgrounds[key]
         slide.shapes.add_picture(io.BytesIO(picture), 0, 0, prs.slide_width, prs.slide_height)
         return slide
 
