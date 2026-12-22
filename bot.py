@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import colorsys
 import zlib
+import importlib
 import io
 import json
 import logging
@@ -23,8 +24,8 @@ import math
 import os
 import random
 import re
+import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 from collections import OrderedDict
@@ -75,7 +76,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "23"
+VERSION = "21"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 420  # секунд на всю сборку
@@ -390,8 +391,7 @@ async def ask_backup(prompt: str, deadline: float) -> dict | None:
 
 class Gemini:
     def __init__(self, api_key: str) -> None:
-        self.client = genai.Client(api_key=api_key, # v1beta явно: в google-genai 3.x по умолчанию стоит v1
-                                   http_options=types.HttpOptions(timeout=120_000, api_version="v1beta"))
+        self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
         self.sem = asyncio.Semaphore(2)
         self.cooldown: dict[str, float] = {}  # модель → когда её можно пробовать снова
 
@@ -419,12 +419,7 @@ class Gemini:
                  "best (sharp, clear main object, no unrelated gadgets, screens, ads, watermarks or big text). "
                  "If every candidate is clearly unrelated to the slide, answer -1 for that slide. "
                  'Return JSON {"choices": [candidate number for each slide, in order]}.']
-        options_ = {"response_mime_type": "application/json"}
-        try:  # новые модели по умолчанию думают долго и могут не уложиться в 25 секунд
-            options_["thinking_config"] = types.ThinkingConfig(thinking_level="low")
-        except Exception:
-            pass
-        config = types.GenerateContentConfig(**options_)
+        config = types.GenerateContentConfig(response_mime_type="application/json")
         try:
             for n, (query, photos) in enumerate(zip(queries, options), 1):
                 parts.append(f"Slide {n}: {query}")
@@ -460,7 +455,7 @@ class Gemini:
     @staticmethod
     def config(thinking: bool) -> types.GenerateContentConfig:
         options = {"response_mime_type": "application/json", "response_schema": DeckModel,
-                   "max_output_tokens": 65536}
+                   "max_output_tokens": 32768}
         if thinking and THINKING:
             try:  # в старых версиях google-genai этого параметра нет
                 options["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)
@@ -849,16 +844,12 @@ AMOUNT = r"(\d{1,2}|" + "|".join(NUMBER_WORDS) + ")"
 def slide_count_after(change: str, count: int) -> int | None:
     """Сколько слайдов просят после правки. None: про количество не говорили."""
     low = change.lower()
-    # «3 слайд», «3-й слайд», «на слайд 2» — это номер слайда; «3 слайда», «5 слайдов» — количество
-    for pattern, sign in ((r"(?:добав\w*|додай\w*|add)", 1), (r"(?:убери\w*|прибери\w*|удали\w*|видали\w*|remove)", -1)):
-        found = re.search(rf"{pattern}\s+(?:(?:ещ[её]|ще|another)\s+)?(?:{AMOUNT}(-?[а-яіїє]{{1,3}})?\s+)?"
-                          r"(?:(?!(?:на|в|во|к|ко|до|у|с|со|из|з|із|on|to|from|in)\s)\w+\s+)?(слайд\w*|slide\w*)", low)
+    for pattern, sign in ((r"(добав\w*|додай\w*|add)", 1), (r"(убери\w*|прибери\w*|удали\w*|видали\w*|remove)", -1)):
+        found = re.search(rf"{pattern}\s+(?:(?:ещ[её]|ще|another)\s+)?(?:{AMOUNT}\s+)?(?:\w+\s+)?(слайд|slide)",
+                          low)
         if found:
-            amount, ordinal, word = found.groups()
-            number = (NUMBER_WORDS.get(amount) or int(amount)) if amount else 1
-            if amount and (ordinal or (word in ("слайд", "slide") and number > 1)):
-                number = 1
-            return count + sign * number
+            amount = found[2]
+            return count + sign * (NUMBER_WORDS.get(amount) or int(amount) if amount else 1)
     # «сделай 8 слайдов» — это количество, а «переделай 3 слайд» — номер слайда
     total = (re.search(r"(?<!\w)(\d{1,2})\s*(слайдов|слайдів|slides)", low)
              or re.search(r"(?<!\w)(?:всего|всього|до|разом|нужно|треба|сделай|зроби|make it)\s+"
@@ -1570,11 +1561,7 @@ async def check_pixabay() -> str:
                                    params={"key": PIXABAY_API_KEY, "q": "cat"}) as r:
                 if r.status != 200:
                     return f"Pixabay: ошибка {r.status}. Проверь, что ключ скопирован полностью."
-                payload = await r.json(content_type=None)
-                hits = payload.get("hits") or []
-                if not hits or not hits[0].get("webformatURL"):
-                    return "Pixabay: ключ работает, но поиск не вернул доступных фотографий."
-                url = hits[0]["webformatURL"]
+                url = (await r.json(content_type=None))["hits"][0]["webformatURL"]
             async with session.get(url) as r:
                 if r.status != 200:
                     return f"Pixabay: ключ работает, но фото не скачивается (ошибка {r.status})."
@@ -2071,16 +2058,23 @@ EMU = 914400      # единиц pptx в дюйме
 
 
 def load_fonts() -> tuple[str, str] | None:
-    """Шрифты для PDF. Установка зависимостей выполняется при деплое, не при запуске бота."""
-    try:
-        from font_roboto import Roboto, RobotoBold
-        return Roboto, RobotoBold
-    except ImportError:
-        log.warning(
-            "Шрифты Roboto не установлены: PDF отключён, PPTX продолжит работать. "
-            "Добавьте пакет font-roboto в requirements.txt, если нужен PDF."
-        )
-        return None
+    """Шрифты для PDF. Если их нет в requirements.txt, бот ставит их сам."""
+    for attempt in range(2):
+        try:
+            from font_roboto import Roboto, RobotoBold
+            return Roboto, RobotoBold
+        except ImportError:
+            if attempt:
+                break
+            try:
+                subprocess.run([sys.executable, "-m", "pip", "install", "fonts", "font-roboto"],
+                               check=True, timeout=180)
+                importlib.invalidate_caches()
+            except Exception as exc:
+                log.warning("Не удалось установить шрифты: %s", exc)
+                break
+    log.warning("Шрифтов нет: PDF отправляться не будет, pptx работает")
+    return None
 
 
 FONTS = load_fonts()
@@ -2152,10 +2146,8 @@ def build_pdf(pptx_data: bytes) -> bytes | None:
         log.info("PDF пропущен: в шрифте нет нужных букв")
         return None
     size = (round(prs.slide_width * PX / EMU), round(prs.slide_height * PX / EMU))
-    # страницы пишем в файл по одной: все сразу занимают слишком много памяти для бесплатного Render
-    folder = tempfile.TemporaryDirectory()
-    path = Path(folder.name) / "deck.pdf"
-    for n, slide in enumerate(prs.slides):
+    pages = []
+    for slide in prs.slides:
         page = Image.new("RGB", size, "white")
         for shape in slide.shapes:
             box = tuple(round(v * PX / EMU) for v in (shape.left, shape.top, shape.width, shape.height))
@@ -2168,10 +2160,10 @@ def build_pdf(pptx_data: bytes) -> bytes | None:
                 draw_shape(page, shape, box)
             elif shape.has_text_frame:
                 draw_textbox(page, shape, box)
-        page.save(path, "PDF", resolution=PX, quality=85, append=n > 0)
-    data = path.read_bytes()
-    folder.cleanup()
-    return data
+        pages.append(page)
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=PX, quality=85)
+    return out.getvalue()
 
 
 # ───────────────────────── Бот ─────────────────────────
@@ -2310,8 +2302,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
 
     @dp.message(Command("slides", "lang", "details", "bg", "mood"))
     async def ask_value(message: Message):
-        command, *rest = message.text.split(maxsplit=1)  # «/details» и текст с новой строки тоже
-        value = rest[0] if rest else ""
+        command, _, value = message.text.partition(" ")
         mode = command[1:].split("@")[0].lower()
         if value.strip():  # «/slides 8» сразу применяет значение
             awaiting.pop(message.from_user.id, None)
@@ -2370,10 +2361,6 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             await apply_value(message, mode, text)
         else:
             await make_presentation(message, text, store.get(uid))
-
-    @dp.message(F.chat.type == "private")
-    async def not_text(message: Message):  # голосовые, фото, стикеры: раньше бот молчал
-        await message.answer("Я понимаю только текст. Напиши тему презентации.")
 
     async def make_presentation(message: Message, text: str, s: Settings):
         uid = message.from_user.id
