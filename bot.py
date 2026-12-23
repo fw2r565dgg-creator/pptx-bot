@@ -26,6 +26,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from collections import OrderedDict
@@ -76,7 +77,7 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "21"
+VERSION = "23"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
 BUILD_TIMEOUT = 420  # секунд на всю сборку
@@ -391,7 +392,8 @@ async def ask_backup(prompt: str, deadline: float) -> dict | None:
 
 class Gemini:
     def __init__(self, api_key: str) -> None:
-        self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
+        self.client = genai.Client(api_key=api_key, # v1beta явно: в google-genai 3.x по умолчанию стоит v1
+                                   http_options=types.HttpOptions(timeout=120_000, api_version="v1beta"))
         self.sem = asyncio.Semaphore(2)
         self.cooldown: dict[str, float] = {}  # модель → когда её можно пробовать снова
 
@@ -419,7 +421,12 @@ class Gemini:
                  "best (sharp, clear main object, no unrelated gadgets, screens, ads, watermarks or big text). "
                  "If every candidate is clearly unrelated to the slide, answer -1 for that slide. "
                  'Return JSON {"choices": [candidate number for each slide, in order]}.']
-        config = types.GenerateContentConfig(response_mime_type="application/json")
+        options_ = {"response_mime_type": "application/json"}
+        try:  # новые модели по умолчанию думают долго и могут не уложиться в 25 секунд
+            options_["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+        except Exception:
+            pass
+        config = types.GenerateContentConfig(**options_)
         try:
             for n, (query, photos) in enumerate(zip(queries, options), 1):
                 parts.append(f"Slide {n}: {query}")
@@ -455,7 +462,7 @@ class Gemini:
     @staticmethod
     def config(thinking: bool) -> types.GenerateContentConfig:
         options = {"response_mime_type": "application/json", "response_schema": DeckModel,
-                   "max_output_tokens": 32768}
+                   "max_output_tokens": 65536}
         if thinking and THINKING:
             try:  # в старых версиях google-genai этого параметра нет
                 options["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)
@@ -744,15 +751,35 @@ def polish(data: dict, lang: str) -> dict:
     return data
 
 
-def wants_quiz(details: str, topic: str = "") -> bool:
-    """Вопросы в конце только по просьбе."""
+QUIZ_WORD = (r"(?:вопрос(?:ы|а|ов|ам|ами|ах)?|запитан(?:ня|ь|нями|ням|нях)|питан(?:ня|ь|нями|ням|нях)|"
+             r"тест(?:ы|и|а|ом|ов|ів|ами)?|викторин\w*|вікторин\w*|quiz(?:zes)?|questions?)(?!\w)")
+NO_QUIZ = (r"(?:\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне делай|\bне роби|"
+           r"\bне добавляй|\bне додавай|\bне хочу|\bникаких|\bжодних|\bубери|\bприбери|\bудали|\bвидали|"
+           r"\bno|\bwithout|\bdon'?t add|\bremove)\s+(?:(?!(?:и|і|та|а|но|але|and)\s)\w+\s+){0,2}" + QUIZ_WORD
+           + "|" + QUIZ_WORD + r"\s+(?:\w+\s+)?(?:не (?:надо|нужн\w*|треба|потрібн\w*|добавляй|делай)|"
+           r"убери|прибери|удали|видали)")
+_AT_END = r"(?:в конц\w*|в кінц\w*|наприкінц\w*|at the end)"
+_ANSWERS = r"(?:и|с|і|та|з|and|with)\s+(?:ответ|відповід|answer)"
+ASK_QUIZ = "|".join((
+    r"контрольн\w*\s+(?:вопрос|запитан|питан)",
+    r"(?<!\w)(?:с|со|з|із|зі|with)\s+(?:(?!(?:и|та)\s)\w+\s+)?" + QUIZ_WORD
+    + r"(?=\s*(?:$|[|,;.!)]|" + _AT_END + "|" + _ANSWERS + r"|(?:для|на|по|for)\s))",
+    r"(?<!\w)(?:добавь\w*|додай\w*|add|сделай\w*|зроби\w*|дай|напиши|включи\w*|встав\w*|нужен|нужн\w*|потрібн\w*|"
+    r"треба|хочу|можно|можна|поменяй\w*|поміняй\w*|измени\w*|переделай\w*|перепиши\w*|замени\w*|заміни\w*|include|change)\s+"
+    r"(?:(?:мне|мені|ещ[её]|ще|пару|несколько|кілька|другие|інші|\d+|a|an|some)\s+){0,2}" + QUIZ_WORD,
+    QUIZ_WORD + r"\s+(?:(?!(?:и|і|та)\s)\w+\s+){0,2}" + _AT_END,
+    _AT_END + r"[\s,:—-]+(?:\w+\s+)?" + QUIZ_WORD,
+    QUIZ_WORD + r"\s+(?:" + _ANSWERS + r"|(?:для|на)\s+(?:проверк|перевірк|закрепл|закріпл|самопроверк|логик|логік))",
+    r"\d+\s+" + QUIZ_WORD,
+    r"(?:review|control|проверочн\w*|перевірочн\w*|логическ\w*|логічн\w*)\s+" + QUIZ_WORD,
+    r"(?:^|[|,;.!]\s*)(?:(?:интересн|цікав)\w*\s+)?" + QUIZ_WORD + r"\s*(?=$|[|,;.!])",
+))
+
+
+def wants_quiz(details: str) -> bool:
+    """Вопросы в конце только по прямой просьбе: одно слово «вопрос» или «тест» её не означает."""
     low = details.lower()
-    if re.search(r"(\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне делай|"
-                 r"\bне добавляй|\bno)\s+(\w+\s+)?(вопрос|тест|запитан|питан|викторин|вікторин|quiz|question)", low):
-        return False
-    asked = r"вопрос|запитан|питанн|\bтест|викторин|вікторин|quiz|question"
-    in_topic = r"(с вопросами|з запитаннями|з питаннями|вопросы в конце|запитання в кінці)"
-    return bool(re.search(asked, low) or re.search(in_topic, topic.lower()))
+    return not re.search(NO_QUIZ, low) and bool(re.search(ASK_QUIZ, low))
 
 
 def wants_thanks(details: str) -> bool:
@@ -760,7 +787,7 @@ def wants_thanks(details: str) -> bool:
     low = details.lower()
     if re.search(r"(без|не надо|не нужно|не треба|no)\s+(спасибо|благодарност|подяк|дякую|thank)", low):
         return False
-    return bool(re.search(r"спасибо|дякую|увагу|за внимание|thank|danke", low))
+    return bool(re.search(r"спасибо|дякую|дякуємо|за увагу|за внимание|thank|danke", low))
 
 
 def wants_answers(details: str) -> bool:
@@ -768,7 +795,7 @@ def wants_answers(details: str) -> bool:
     low = details.lower()
     if re.search(r"(без|не надо|не нужн\w*|не треба|no)\s+(ответ|відповід|answer)", low):
         return False
-    return bool(re.search(r"ответ|відповід|answer", low))
+    return bool(re.search(r"(?<!\w)(?:ответ(?:ы|а|ов|ам|ами)?|відповід(?:ь|і|ей|ями)|answers?)(?!\w)", low))
 
 
 # для кого презентация: проверяем по порядку
@@ -819,7 +846,7 @@ ADJUSTMENTS = (r"(по)?(короч|коротш|прощ|простіш|ярч|
 
 def is_change(text: str) -> bool:
     low = re.sub(r"^(а |и |ну |та )?((пожалуйста|будь ласка|please)[, ]+)?", "", text.lower().strip())
-    if re.match(CHANGE_CLEAR, low):
+    if re.match(CHANGE_CLEAR, low) or re.fullmatch(rf"(?:{NO_QUIZ})[.!]*", low):
         return True
     match = re.match(CHANGE_MAYBE, low)
     if not match:
@@ -844,12 +871,16 @@ AMOUNT = r"(\d{1,2}|" + "|".join(NUMBER_WORDS) + ")"
 def slide_count_after(change: str, count: int) -> int | None:
     """Сколько слайдов просят после правки. None: про количество не говорили."""
     low = change.lower()
-    for pattern, sign in ((r"(добав\w*|додай\w*|add)", 1), (r"(убери\w*|прибери\w*|удали\w*|видали\w*|remove)", -1)):
-        found = re.search(rf"{pattern}\s+(?:(?:ещ[её]|ще|another)\s+)?(?:{AMOUNT}\s+)?(?:\w+\s+)?(слайд|slide)",
-                          low)
+    # «3 слайд», «3-й слайд», «на слайд 2» — это номер слайда; «3 слайда», «5 слайдов» — количество
+    for pattern, sign in ((r"(?:добав\w*|додай\w*|add)", 1), (r"(?:убери\w*|прибери\w*|удали\w*|видали\w*|remove)", -1)):
+        found = re.search(rf"{pattern}\s+(?:(?:ещ[её]|ще|another)\s+)?(?:{AMOUNT}(-?[а-яіїє]{{1,3}})?\s+)?"
+                          r"(?:(?!(?:на|в|во|к|ко|до|у|с|со|из|з|із|on|to|from|in)\s)\w+\s+)?(слайд\w*|slide\w*)", low)
         if found:
-            amount = found[2]
-            return count + sign * (NUMBER_WORDS.get(amount) or int(amount) if amount else 1)
+            amount, ordinal, word = found.groups()
+            number = (NUMBER_WORDS.get(amount) or int(amount)) if amount else 1
+            if amount and (ordinal or (word in ("слайд", "slide") and number > 1)):
+                number = 1
+            return count + sign * number
     # «сделай 8 слайдов» — это количество, а «переделай 3 слайд» — номер слайда
     total = (re.search(r"(?<!\w)(\d{1,2})\s*(слайдов|слайдів|slides)", low)
              or re.search(r"(?<!\w)(?:всего|всього|до|разом|нужно|треба|сделай|зроби|make it)\s+"
@@ -868,11 +899,14 @@ def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
     parts = [part for part in old_parts if part and not any(
         re.search(t, part.lower()) and re.search(t, new.lower()) for t in TOPICS_OF_WISH)]
     details = " | ".join([new] + parts)[:MAX_DETAILS_LEN]
+    old = " | ".join(part for part in old_details.split(" | ") if part)
+    if wants_quiz(old) and not re.search(NO_QUIZ, new.lower()) and not wants_quiz(details):
+        keep = "с вопросами и ответами" if wants_answers(old) else "с вопросами в конце"
+        details = " | ".join([new, keep] + parts)[:MAX_DETAILS_LEN]
     asked = slide_count_after(change, count)
     if asked is not None:
         count = asked
     else:  # новий слайд із фактами чи питаннями не забирає місце в основної частини
-        old = " | ".join(part for part in old_details.split(" | ") if part)
         count += int(facts_mode(details) == "end") - int(facts_mode(old) == "end")
         count += int(wants_quiz(details)) - int(wants_quiz(old))
     return details, max(MIN_SLIDES, min(MAX_SLIDES, count))
@@ -881,7 +915,7 @@ def merge_change(old_details: str, change: str, count: int) -> tuple[str, int]:
 def facts_mode(details: str) -> str:
     """"" = без фактов, "slides" = на слайдах, "end" = отдельным слайдом в конце."""
     low = details.lower()
-    if not re.search(r"факт(?!ор)|\bfacts?\b", low):
+    if not re.search(r"(?<!\w)факт(?:ы|и|а|у|ом|ов|ів|ам|ами|ах)?(?!\w)|\bfacts?\b", low):
         return ""
     if re.search(r"(\bбез|\bне надо|\bне нужн\w*|\bне треба|\bне потрібн\w*|\bне пиши|\bне добавляй|"
                  r"\bне додавай|\bno)\s+(\w+\s+)?(факт|\w*\s*fact)", low):
@@ -925,7 +959,7 @@ Return JSON with:
   chronology), "cards" (3 short parallel items of at most 12 words each, good for the conclusion). Use "steps" and
   "cards" for at most one third of the slides,
   icon: one name from the drawings list that matches this slide.
-- quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list"}
+- quiz: {"4 questions with short answers, based on the slides, in the style the user asked for (e.g. logic questions)" if quiz else "empty list, and no control questions on any slide"}
 - quiz_heading, fact_label, answers_label, thanks: short labels in {lang}.
 - intro_label ("Introduction"), conclusion_label ("Conclusion: what we learned"), facts_label ("Fun facts"), in {lang}.
 Audience and style (this overrides the bullet counts and lengths above):
@@ -960,7 +994,7 @@ Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
 3. Content: concrete, no filler, no idea repeated between slides, one consistent terminology.
 4. Logic: introduction, main part from simple to complex, conclusion that only sums up; each heading matches its slide.
 5. Audience: {AUDIENCE_PROMPTS[audience]}
-6. Quiz questions are answerable from the slides and the answers are correct.
+6. {"Quiz questions are answerable from the slides and the answers are correct." if draft.get("quiz") else "There is no quiz: keep the quiz list empty and add no questions for the audience."}
 Automatic checks found these problems, fix every one:
 {found}
 Return the whole JSON with the same fields and exactly {len(draft["slides"])} slides. Keep layout and icon values.
@@ -981,8 +1015,10 @@ def merge_review(draft: dict, edited: dict) -> dict | None:
         for key in ("heading", "lead", "fact", "image_query"):
             new[key] = new[key] or old[key]
     result["slides"] = slides
+    draft_quiz = draft.get("quiz") or []
     quiz = normalize_quiz(edited)
-    result["quiz"] = quiz if len(quiz) >= len(draft.get("quiz") or []) else draft.get("quiz")
+    # редактор только исправляет вопросы: добавить их от себя он не может
+    result["quiz"] = quiz if draft_quiz and len(quiz) >= len(draft_quiz) else draft_quiz
     return result
 
 
@@ -995,7 +1031,7 @@ async def generate_deck(gemini: Gemini, topic: str, total: int, lang_code: str, 
                         previous: str = "", change: str = "", progress=None) -> dict:
     lang = lang_info(lang_code)
     deadline = time.monotonic() + TEXT_TIMEOUT
-    quiz_on = total >= 3 and wants_quiz(details, topic)
+    quiz_on = total >= 3 and wants_quiz(details)
     facts = facts_mode(details)
     # минус титульный и слайды в конце; вступление, основная часть и вывод есть всегда
     answers_on = quiz_on and wants_answers(details)
@@ -2146,8 +2182,10 @@ def build_pdf(pptx_data: bytes) -> bytes | None:
         log.info("PDF пропущен: в шрифте нет нужных букв")
         return None
     size = (round(prs.slide_width * PX / EMU), round(prs.slide_height * PX / EMU))
-    pages = []
-    for slide in prs.slides:
+    # страницы пишем в файл по одной: все сразу занимают слишком много памяти для бесплатного Render
+    folder = tempfile.TemporaryDirectory()
+    path = Path(folder.name) / "deck.pdf"
+    for n, slide in enumerate(prs.slides):
         page = Image.new("RGB", size, "white")
         for shape in slide.shapes:
             box = tuple(round(v * PX / EMU) for v in (shape.left, shape.top, shape.width, shape.height))
@@ -2160,24 +2198,30 @@ def build_pdf(pptx_data: bytes) -> bytes | None:
                 draw_shape(page, shape, box)
             elif shape.has_text_frame:
                 draw_textbox(page, shape, box)
-        pages.append(page)
-    out = io.BytesIO()
-    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=PX, quality=85)
-    return out.getvalue()
+        page.save(path, "PDF", resolution=PX, quality=85, append=n > 0)
+    data = path.read_bytes()
+    folder.cleanup()
+    return data
 
 
 # ───────────────────────── Бот ─────────────────────────
 
 
 def split_wishes(main: str) -> tuple[str, str]:
-    """Отделяет просьбу о фактах, написанную вместе с темой."""
+    """Отделяет просьбу о фактах и вопросах, написанную вместе с темой."""
     start = (r"[,;.]\s*|\s+(?=(?:и|та|а|также|також|с|со|з|із|зі|без|добавь|додай|with|without|and|add|"
-             r"в конце|в кінці|наприкінці|интересн\w*|цікав\w*|спасибо|дякую)\b)")
+             r"в конце|в кінці|наприкінці|интересн\w*|цікав\w*|спасибо|дякую)\b"
+             r"|(?:контрольн\w*\s+)?(?:вопрос|запитан|питанн)\w*\s+(?:в конц|в кінц|наприкінц))")
     wish = (r"(?:(?:и|та|а|также|також|с|со|з|із|зі|with|and|в конце|в кінці|наприкінці|at the end)\s+)*"
             r"(?:(?:добавь|додай|add|без|without)\s+(?:\w+\s+)?(?:факт|fact)"
             r"|(?:интересн|цікав|interesting|fun)\w*\s+(?:факт|fact)"
             r"|(?:факт\w*|facts?)\s+(?:в конце|в кінці|наприкінці|at the end)"
-            r"|(?:спасибо|дякую)\s+за\s+(?:внимание|увагу))")
+            r"|(?:спасибо|дякую)\s+за\s+(?:внимание|увагу)"
+            r"|(?:(?:добавь|додай|add|без|without|не надо|не нужн\w*|не треба)\s+)?(?:a\s+)?"
+            r"(?:(?:контрольн|проверочн|перевірочн|review|control)\w*\s+)?"
+            r"(?:вопрос\w*|запитан\w*|питанн\w*|питань|викторин\w*|вікторин\w*|тестом|тест(?=\s+в)|quiz|questions?)"
+            r"(?=\s*(?:$|[,.;!]|в конц|в кінц|наприкінц|at the end|(?:и|с|і|та|з|and|with)\s+(?:ответ|відповід|answer)|"
+            r"для\s+(?:детей|класса|проверки|дітей|класу|перевірки))))")
     for m in re.finditer(start, main, flags=re.I):
         head, tail = main[:m.start()], main[m.end():]
         if head.strip() and re.match(wish, tail, flags=re.I):
@@ -2229,7 +2273,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
     prompts = {
         "slides": f"Напиши число слайдов ({MIN_SLIDES}–{MAX_SLIDES}):",
         "lang": "Напиши язык:",
-        "details": "Напиши пожелания (например: интересно, с вопросами в конце):",
+        "details": "Напиши пожелания для всех следующих презентаций (например: коротко, для школы):",
         "bg": "Что нарисовать на фоне? Например: собачки, космос, цветы. Или напиши «авто».",
         "mood": "Какие фото хочешь? Например: грустные, уютные, ностальгия. Или «авто».",
     }
@@ -2296,13 +2340,14 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
                 reply = "Настроение фото сохранено."
         else:
             s.details = text[:MAX_DETAILS_LEN]
-            reply = "Пожелания сохранены. Теперь отправь тему."
+            reply = "Пожелания сохранены и действуют на все презентации, пока не нажмёшь «🗑 Очистить». Теперь отправь тему."
         store.save()
         await message.answer(reply, reply_markup=keyboard(s))
 
     @dp.message(Command("slides", "lang", "details", "bg", "mood"))
     async def ask_value(message: Message):
-        command, _, value = message.text.partition(" ")
+        command, *rest = message.text.split(maxsplit=1)  # «/details» и текст с новой строки тоже
+        value = rest[0] if rest else ""
         mode = command[1:].split("@")[0].lower()
         if value.strip():  # «/slides 8» сразу применяет значение
             awaiting.pop(message.from_user.id, None)
@@ -2361,6 +2406,10 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             await apply_value(message, mode, text)
         else:
             await make_presentation(message, text, store.get(uid))
+
+    @dp.message(F.chat.type == "private")
+    async def not_text(message: Message):  # голосовые, фото, стикеры: раньше бот молчал
+        await message.answer("Я понимаю только текст. Напиши тему презентации.")
 
     async def make_presentation(message: Message, text: str, s: Settings):
         uid = message.from_user.id
