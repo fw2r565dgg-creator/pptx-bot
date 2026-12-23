@@ -77,12 +77,12 @@ PIXABAY_API_KEY = (os.getenv("PIXABAY_API_KEY") or "").strip()
 PEXELS_API_KEY = (os.getenv("PEXELS_API_KEY") or "").strip()
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE") or "user_settings.json")
 
-VERSION = "23"
+VERSION = "24"
 MIN_SLIDES, MAX_SLIDES, DEFAULT_SLIDES = 2, 25, 6
 MAX_TOPIC_LEN, MAX_DETAILS_LEN, MAX_LANG_LEN = 500, 700, 50
-BUILD_TIMEOUT = 420  # секунд на всю сборку
-TEXT_TIMEOUT = 270   # из них на текст и проверку
-CALL_TIMEOUT = 100   # на один ответ Gemini
+BUILD_TIMEOUT = 480  # секунд на всю сборку
+TEXT_TIMEOUT = 330   # из них на текст и проверку
+CALL_TIMEOUT = 80    # на один ответ Gemini
 MAX_PARALLEL = 2     # одновременных сборок (на бесплатном хостинге мало памяти)
 MAX_REMEMBERED = 30  # для скольких людей помним последнюю презентацию
 MAX_PHOTO_BYTES = 12_000_000
@@ -415,10 +415,12 @@ class Gemini:
         except Exception as exc:
             log.warning("Не удалось получить список моделей: %s", type(exc).__name__)
 
-    async def pick_photos(self, topic: str, queries: list[str], options: list[list[bytes]]) -> list[int]:
+    async def pick_photos(self, topic: str, queries: list[str], options: list[list[bytes]],
+                          color: str = "") -> list[int]:
         """Номер лучшего фото для каждого слайда, -1 если не подходит ни одно. Не вышло: останется первое."""
         parts = [f"Presentation topic: {topic!r}. For each slide choose the candidate photo that shows the subject "
-                 "best (sharp, clear main object, no unrelated gadgets, screens, ads, watermarks or big text). "
+                 "best (sharp, clear main object, no unrelated computers, gadgets, logos, ads, watermarks or big text; "
+                 f"calm and uncluttered{f', in tones that suit a {color} design' if color else ''}). "
                  "If every candidate is clearly unrelated to the slide, answer -1 for that slide. "
                  'Return JSON {"choices": [candidate number for each slide, in order]}.']
         options_ = {"response_mime_type": "application/json"}
@@ -500,7 +502,8 @@ class Gemini:
                         continue
                     pause = {403: 3600, 404: 3600, 429: 90}.get(code)
                     if isinstance(exc, asyncio.TimeoutError):
-                        pause = 60
+                        # зависшую модель долго не трогаем, если ей дали полное время
+                        pause = 600 if left >= CALL_TIMEOUT else 60
                     if pause:  # не долбим модель, которая сейчас не ответит
                         self.cooldown[model] = time.monotonic() + pause
                         break
@@ -734,6 +737,12 @@ def lint(data: dict, lang: str, audience: str, count: int, facts: bool, quiz_on:
             if not q["answer"]:
                 problems.append(f"quiz question {i}: answer is missing")
     return problems
+
+
+def serious(problems: list[str]) -> int:
+    """Сколько замечаний по-настоящему портят текст."""
+    return sum(bool(re.search(r"missing|unfinished|not translated|letters|not in English|needs \d|exactly", p))
+               for p in problems)
 
 
 def polish(data: dict, lang: str) -> dict:
@@ -974,7 +983,10 @@ Do not overstate effects: write that something often helps, not that it always d
 The conclusion sums up briefly in new words instead of copying earlier bullets.
 For feelings or other abstract topics, image_query names calm scenes (forest path, notebook pen, sunrise),
 never laptops or phones unless the slide is about them.
-Use only facts you are sure about. No markdown, no emoji. Pictures and layout are handled by the program,
+Use only facts you are sure about. Write "always" or "never" only when there are no exceptions, and check that
+each example really shows the rule. Put words and phrases given as examples in quotation marks. Every bullet must
+belong to its slide heading. image_query never names computers, phones or logos unless the slide is about them.
+No markdown, no emoji. Pictures and layout are handled by the program,
 so never mention design wishes in the text."""
 
 
@@ -989,7 +1001,8 @@ Topic: {json.dumps(topic, ensure_ascii=False)}
 Wishes of the user: {json.dumps(details or "none", ensure_ascii=False)}
 {task}
 1. Facts: correct or delete anything false, doubtful or exaggerated. Never invent numbers, dates, names or quotes;
-   when unsure, replace with a safer well-known statement.
+   when unsure, replace with a safer well-known statement. For school subjects check every definition, rule and
+   example against the standard curriculum, including exceptions. Example words and phrases go in quotation marks.
 2. Language: natural literate {lang}; grammar, spelling, punctuation, agreement; no word-for-word translation.
 3. Content: concrete, no filler, no idea repeated between slides, one consistent terminology.
 4. Logic: introduction, main part from simple to complex, conclusion that only sums up; each heading matches its slide.
@@ -1059,13 +1072,14 @@ Apply exactly this change and include any information the user gives about it. K
 sentences, image_query, layout and icon values word for word."""
 
     await stage("✍️ Пишу план и текст…")
-    data = await gemini.ask(prompt, deadline)
+    draft_deadline = deadline - (90 if EDITOR else 0)  # последние 90 секунд — редактору
+    data = await gemini.ask(prompt, draft_deadline)
     slides = normalize_slides(data)
 
     if len(slides) < count:  # одна повторная попытка, и берём лучший вариант
         log.info("Получено %d слайдов из %d, прошу ещё раз", len(slides), count)
         try:
-            second = await gemini.ask(prompt, deadline)
+            second = await gemini.ask(prompt, draft_deadline)
         except UserError:
             if not slides:
                 raise
@@ -1094,9 +1108,14 @@ sentences, image_query, layout and icon values word for word."""
             merged = merge_review(data, edited)
             if merged:
                 after = lint(merged, lang_code, audience, count, bool(facts), quiz_on)
-                if len(after) <= len(problems):  # правка не должна делать хуже
+                # длина или похожие фразы — не повод выбросить исправленные факты и ошибки
+                if serious(after) <= serious(problems):
                     log.info("После редактора замечаний %d", len(after))
                     data, reviewed = merged, True
+                else:
+                    log.warning("Правку редактора не принял: %s", "; ".join(after)[:500])
+            else:
+                log.warning("Правку редактора не принял: другое число слайдов")
         except Exception as exc:
             log.warning("Редактор не ответил: %s", exc)
     data = polish(data, lang_code)
@@ -1136,8 +1155,11 @@ sentences, image_query, layout and icon values word for word."""
         r"(без|убери|прибери|remove)\s+(\w+\s+)?(рисун|малюн|значк|doodle)", low)
     # «сдержанно» = спокойный цветной стиль: не белый лист и не сетка значков
     calm, calm_style = "", ""
-    if (strict or theme == "business") and theme not in ("dark", "bright") and not background and not drawings:
-        named = next((c for c, words in CALM_WORDS.items() if re.search(words, colors_low)), "")
+    named = next((c for c, words in CALM_WORDS.items() if re.search(words, colors_low)), "")
+    # «коричневый цвет на фоне»: нужен такой фон, а не белый с полоской (и без слова «сдержанно» тоже)
+    filled = bool(named) and bool(re.search(r"фон|тло|тлі|background", low)) and not background and not drawings
+    if filled or ((strict or theme == "business") and theme not in ("dark", "bright")
+                  and not background and not drawings):
         chosen = color if color in THEMES else (theme if explicit else "")
         number = zlib.crc32(topic.encode())  # запас, если ИИ не назвал цвет или стиль
         calm = (CALM.get(named) or CALM.get(CALM_FROM_THEME.get(chosen, ""))
@@ -1146,7 +1168,7 @@ sentences, image_query, layout and icon values word for word."""
         calm_style = str(data.get("calm_style") or "").lower()
         if calm_style not in CALM_STYLES:
             calm_style = CALM_STYLES[number % len(CALM_STYLES)]
-    plain = strict and theme == "dark" and not background and not drawings
+    plain = strict and theme == "dark" and not background and not drawings and not filled
 
     raw_icons = data.get("icons") if isinstance(data.get("icons"), list) else []
     icons = [i for i in raw_icons if isinstance(i, str) and i in ICONS] or ["star", "book", "bulb", "pencil"]
@@ -1194,6 +1216,8 @@ sentences, image_query, layout and icon values word for word."""
         "plain": plain,
         "calm": calm,
         "calm_style": calm_style,
+        "filled": filled,
+        "color_hint": named if filled else "",
         "background_query": background_query,
         "mood": mood,
         "mood_word": MOODS[mood][1] if mood in MOODS else clean(data.get("photo_mood"), 30),
@@ -1511,9 +1535,19 @@ def make_background(theme: str, icons: list[str], seed: int, card: tuple,
     return out.getvalue()
 
 
-def make_calm_background(color: str, style: str) -> bytes:
+def make_calm_background(color: str, style: str, filled: bool = False) -> bytes:
     """Сдержанный фон в одном из трёх оформлений, украшения не залезают на текст и фото."""
     bg, accent, soft, _ = (hex_rgb(c) for c in calm_palette(color))
+    if filled:  # человек просил цветной фон: фон этого цвета и тёплая светлая панель под текст
+        base = hex_rgb(color)
+        shade = Image.linear_gradient("L").resize((3200, 1800))
+        img = Image.composite(Image.new("RGB", shade.size, base),
+                              Image.new("RGB", shade.size, tuple(round(c * 0.68) for c in base)), shade)
+        panel = tuple(round(255 - (255 - c) * 0.14) for c in base)
+        ImageDraw.Draw(img).rounded_rectangle([132, 96, 3067, 1704], radius=72, fill=panel)
+        out = io.BytesIO()
+        img.resize((1280, 720), Image.Resampling.LANCZOS).save(out, "JPEG", quality=92, optimize=True)
+        return out.getvalue()
     img = Image.new("RGBA", (3200, 1800), bg + (255,))  # вдвое крупнее: края гладкие
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
@@ -1646,6 +1680,15 @@ def prepare_photo(raw: bytes, mood: str = "", size=(900, 782), bright: bool = Fa
             return out.getvalue()
     except Exception:
         return None
+
+
+def tone(photo: bytes, color: str) -> bytes:
+    """Чуть приглушает фото и подкрашивает в цвет оформления, чтобы оно не спорило с фоном."""
+    with Image.open(io.BytesIO(photo)) as img:
+        calmer = ImageEnhance.Color(img.convert("RGB")).enhance(0.7)
+    out = io.BytesIO()
+    Image.blend(calmer, Image.new("RGB", calmer.size, hex_rgb(color)), 0.1).save(out, "JPEG", quality=85)
+    return out.getvalue()
 
 
 async def fetch_photos(queries: list[str], mood_word: str = "", mood: str = "",
@@ -1787,6 +1830,7 @@ def glue(text: str, lang: str) -> str:
         return text
     text = re.sub(r"(?i)(?<![^\s(«\u00a0])(в|и|к|о|с|у|я|а|на|по|из|за|от|до|не|но|ни|со|во|ко|об|і|й|з|є|та|що|із|зі) ",
                   "\\1\u00a0", text)
+    text = re.sub(r" (?=[^\s\u00a0]{1,4}$)", "\u00a0", text)
     return text.replace(" —", "\u00a0—")
 
 
@@ -1913,6 +1957,10 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
     if calm:
         _, accent, _, soft = calm_palette(calm)
         fg, muted = THEMES["business"][3:5]
+    filled = bool(calm) and deck.get("filled", False)
+    if filled:
+        soft = calm_palette(calm)[0]  # светлые карточки на бежевой панели
+        photos = [tone(photo, calm) if photo else None for photo in photos]
     on_accent = THEMES["dark"][0] if theme == "dark" and not calm else "FFFFFF"
     thanks = wants_thanks(details)
 
@@ -1933,7 +1981,7 @@ def build_pptx(deck: dict, photos: list[bytes | None], details: str,
             return slide
         key = ("calm",) if calm else card
         if key not in backgrounds:
-            backgrounds[key] = (make_calm_background(calm, deck.get("calm_style", "side")) if calm else
+            backgrounds[key] = (make_calm_background(calm, deck.get("calm_style", "side"), filled) if calm else
                                 make_background(theme, deck["icons"], seed, card, background))
         picture = backgrounds[key]
         slide.shapes.add_picture(io.BytesIO(picture), 0, 0, prs.slide_width, prs.slide_height)
@@ -2484,7 +2532,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             if missing:
                 fetched = await fetch_photos([queries[i] for i in missing], deck["mood_word"],
                                              deck["mood"], bright=deck["bright"], skip=skip,
-                                             chooser=lambda q, o: gemini.pick_photos(deck["title"], q, o))
+                                             chooser=lambda q, o: gemini.pick_photos(deck["title"], q, o, deck["color_hint"]))
                 for i, photo in zip(missing, fetched):
                     photos[i] = photo
             deck["photo_cache"] = list(zip(queries, photos))
@@ -2508,7 +2556,7 @@ def build_dispatcher(gemini: Gemini, store: Store) -> Dispatcher:
             slides_total = 1 + len(deck["slides"]) + int(bool(deck["end_facts"])) + int(bool(deck["quiz"])) + int(bool(deck["quiz"]) and deck["answers_slide"])
             got = sum(p is not None for p in photos)
             checked = ("Текст проверен автоматически и ИИ-редактором" if deck["reviewed"] else
-                       "Текст прошёл только автопроверку" if not change else "Правка внесена")
+                       "⚠️ Вторая проверка не прошла: перепроверь факты и знаки" if not change else "Правка внесена")
             if pdf:
                 await send(lambda: message.answer_document(
                     BufferedInputFile(pdf, filename=file_name(deck["title"])[:-5] + ".pdf"),
